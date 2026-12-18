@@ -4,12 +4,14 @@
   "description": "Backend pro online 1v1 karetní hru Mysteria",
   "main": "server.js",
   "engines": {
-    "node": ">=18.0.0"
+    "node": "24.x"
   },
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",
-    "build": "echo 'No build step required'"
+    "build": "echo 'No build step required'",
+    "test": "node --test test/*.test.js",
+    "ai:arena": "node scripts/arena.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.39.0",

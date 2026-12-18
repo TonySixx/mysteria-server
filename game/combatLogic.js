@@ -1,5 +1,6 @@
 const { checkGameOver, addCombatLogMessage } = require("./gameLogic");
 const { UnitCard, SpellCard } = require('./CardClasses');
+const { random, uniqueId, debugLog } = require('./engineUtils');
 
 // Helper funkce pro bezpečnou kopii herního stavu
 function cloneGameState(state) {
@@ -18,7 +19,7 @@ function cloneGameState(state) {
 
 function attack(attackerIndex, targetIndex, isHeroAttack) {
     return (state) => {
-        console.log('Začátek útoku:', {
+        debugLog('Začátek útoku:', {
             attackerIndex,
             targetIndex,
             isHeroAttack,
@@ -32,7 +33,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
         // Najdeme útočníka
         const attacker = newState.players[attackerPlayerIndex].field[attackerIndex];
         
-        console.log('Útočník:', {
+        debugLog('Útočník:', {
             name: attacker?.name,
             attack: attacker?.attack,
             hasAttacked: attacker?.hasAttacked,
@@ -41,7 +42,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
 
         // Kontroly
         if (!attacker) {
-            console.log('Chyba: Útočník neexistuje');
+            debugLog('Chyba: Útočník neexistuje');
             return { 
                 ...newState, 
                 notification: { 
@@ -52,7 +53,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
         }
 
         if (attacker.frozen) {
-            console.log('Chyba: Útočník je zmražený');
+            debugLog('Chyba: Útočník je zmražený');
             return { 
                 ...newState, 
                 notification: { 
@@ -63,7 +64,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
         }
 
         if (attacker.hasAttacked) {
-            console.log('Chyba: Útočník již útočil');
+            debugLog('Chyba: Útočník již útočil');
             return { 
                 ...newState, 
                 notification: { 
@@ -78,7 +79,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
             unit && unit.hasTaunt
         );
         
-        console.log('Kontrola Taunt:', {
+        debugLog('Kontrola Taunt:', {
             hasTauntMinion,
             defenderField: newState.players[defenderPlayerIndex].field.map(unit => ({
                 name: unit?.name,
@@ -88,7 +89,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
 
         if (hasTauntMinion) {
             if (isHeroAttack) {
-                console.log('Chyba: Pokus o útok na hrdinu přes Taunt');
+                debugLog('Chyba: Pokus o útok na hrdinu přes Taunt');
                 return { 
                     ...newState, 
                     notification: { 
@@ -100,7 +101,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
             
             const target = newState.players[defenderPlayerIndex].field[targetIndex];
             if (!target?.hasTaunt) {
-                console.log('Chyba: Pokus o útok na jednotku bez Taunt, když je na poli Taunt');
+                debugLog('Chyba: Pokus o útok na jednotku bez Taunt, když je na poli Taunt');
                 return { 
                     ...newState, 
                     notification: { 
@@ -122,6 +123,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
             attacker
         };
         
+        var secretResult;
         var stateAfterSecrets;
         var shouldContinue;
         var attackerIsDead = false;
@@ -151,7 +153,8 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
         const updatedState = stateAfterSecrets;
         
         // Znovu získáme útočníka, protože mohl být změněn tajnými kartami
-        const updatedAttacker = updatedState.players[attackerPlayerIndex].field[attackerIndex];
+        // a jeho index se mohl posunout, pokud tajná karta zabila jednotky před ním
+        const updatedAttacker = updatedState.players[attackerPlayerIndex].field.find(unit => unit === attacker);
         
         // Pokud útočník už neexistuje nebo je zmražený, ukončíme útok
         if (!updatedAttacker || updatedAttacker.frozen || attackerIsDead) {
@@ -171,7 +174,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
             const defenderName = updatedState.players[defenderPlayerIndex].username;
             var blindnessLogged = false;
 
-            if (updatedAttacker.isBlind && Math.random() < 0.5) {
+            if (updatedAttacker.isBlind && random() < 0.5) {
                 addCombatLogMessage(updatedState, `<span class="${attackerPlayerIndex === 0 ? 'player-name' : 'enemy-name'}">${attackerName}'s</span> <span class="spell-name">${updatedAttacker.name}</span> missed the attack to ${defenderName}'s hero`);
                 blindnessLogged = true;
             }
@@ -307,11 +310,11 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
         } else {
             const target = updatedState.players[defenderPlayerIndex].field[targetIndex];
             if (!target) {
-                console.log('Chyba: Cíl útoku neexistuje');
+                debugLog('Chyba: Cíl útoku neexistuje');
                 return updatedState;
             }
 
-            console.log('Útok na jednotku:', {
+            debugLog('Útok na jednotku:', {
                 targetBefore: {
                     name: target.name,
                     health: target.health,
@@ -327,7 +330,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
             // Uložíme si informaci o tom, zda byl útok ovlivněn slepotou
             const wasBlindnessLogged = handleCombat(updatedAttacker, target, updatedState, attackerPlayerIndex);
 
-            console.log('Po útoku:', {
+            debugLog('Po útoku:', {
                 targetAfter: {
                     name: target.name,
                     health: target.health,
@@ -379,7 +382,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
 }
 
 function handleCombat(attacker, defender, state, attackerPlayerIndex) {
-    console.log('Začátek souboje:', {
+    debugLog('Začátek souboje:', {
         attacker: {
             name: attacker.name,
             attack: attacker.attack,
@@ -397,8 +400,8 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
     const defenderInitialHealth = defender.health;
 
     // Určíme, zda útočník mine svůj útok
-    const attackerMissed = attacker.isBlind && Math.random() < 0.5;
-    const defenderMissed = defender.isBlind && Math.random() < 0.5;
+    const attackerMissed = attacker.isBlind && random() < 0.5;
+    const defenderMissed = defender.isBlind && random() < 0.5;
 
 
     let blindnessWasLogged = false;
@@ -583,11 +586,11 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
     }
 
     // Upravíme logiku pro Cursed Warrior - aplikujeme dvojnásobné poškození vždy
-    if (attacker.isCursed && !attackerDivineShieldBrokenInThisCombat) {
+    if (attacker.isCursed && !attackerDivineShieldBrokenInThisCombat && !defenderMissed) {
         attacker.health -= defender.attack; // Druhé poškození pro útočníka
         addCombatLogMessage(state, `<span class="spell-name">${attacker.name}</span> takes <span class="damage">double damage (${defender.attack * 2})</span> due to curse`);
     }
-    if (defender.isCursed && !defenderDivineShieldBrokenInThisCombat) {
+    if (defender.isCursed && !defenderDivineShieldBrokenInThisCombat && !attackerMissed) {
         defender.health -= attacker.attack; // Druhé poškození pro obránce
         addCombatLogMessage(state, `<span class="spell-name">${defender.name}</span> takes <span class="damage">double damage (${attacker.attack * 2})</span> due to curse`);
     }
@@ -606,7 +609,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
         const availableTargets = opponent.field.filter(unit => unit && unit.health > 0);
         
         if (availableTargets.length > 0) {
-            const randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
+            const randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
             randomTarget.frozen = true;
             randomTarget.frozenLastTurn = false;
             addCombatLogMessage(state, `<span class="${attackerPlayerIndex === 0 ? 'player-name' : 'enemy-name'}">${state.players[attackerPlayerIndex].username}'s</span> <span class="spell-name">Ice Revenant</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
@@ -619,7 +622,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
         const availableTargets = opponent.field.filter(unit => unit && unit.health > 0);
         
         if (availableTargets.length > 0) {
-            const randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
+            const randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
             randomTarget.frozen = true;
             randomTarget.frozenLastTurn = false;
             addCombatLogMessage(state, `<span class="${(1 - attackerPlayerIndex) === 0 ? 'player-name' : 'enemy-name'}">${state.players[1 - attackerPlayerIndex].username}'s</span> <span class="spell-name">Ice Revenant</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
@@ -634,7 +637,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
             const opponent = state.players[1 - attackerPlayerIndex];
             const availableTargets = opponent.field.filter(unit => unit && unit.health > 0);
             if (availableTargets.length > 0) {
-                const randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
+                const randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
                 randomTarget.frozen = true;
                 randomTarget.frozenLastTurn = false;
                 addCombatLogMessage(state, `<span class="${attackerPlayerIndex === 0 ? 'player-name' : 'enemy-name'}">${state.players[attackerPlayerIndex].username}'s</span> <span class="spell-name">Frost Spirit</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
@@ -668,7 +671,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
             if (fieldIndex !== -1) {
                 // Vytvoříme Phoenix Hatchling
                 const hatchling = new UnitCard(
-                    `hatchling-${Date.now()}`,
+                    uniqueId('hatchling'),
                     'Phoenix Hatchling',
                     2,
                     2,
@@ -693,7 +696,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
         if (attacker.name === 'Fire Dragon') {
             const attackerPlayer = state.players[attackerPlayerIndex];
             const fireball = new SpellCard(
-                `fireball-${Date.now()}`,
+                uniqueId('fireball'),
                 'Fireball',
                 4,
                 'Deal 6 damage to enemy hero',
@@ -702,7 +705,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
             );
             
             // Vložíme Fireball na náhodnou pozici v balíčku
-            const randomIndex = Math.floor(Math.random() * (attackerPlayer.deck.length + 1));
+            const randomIndex = Math.floor(random() * (attackerPlayer.deck.length + 1));
             attackerPlayer.deck.splice(randomIndex, 0, fireball);
             
             addCombatLogMessage(state, `<span class="${attackerPlayerIndex === 0 ? 'player-name' : 'enemy-name'}">${attackerPlayer.username}'s</span> <span class="spell-name">Fire Dragon</span> shuffled a <span class="spell-name">Fireball</span> into their deck`);
@@ -720,7 +723,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
             const attackerPlayer = state.players[attackerPlayerIndex];
             for (let i = 0; i < 2; i++) {
                 const arcaneWisp = new UnitCard(
-                    `wisp-${Date.now()}-${i}`,
+                    uniqueId('wisp'),
                     'Arcane Wisp',
                     1,
                     1,
@@ -730,7 +733,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
                     'uncommon'
                 );
                 // Vložíme Arcane Wisp na náhodnou pozici v balíčku
-                const randomIndex = Math.floor(Math.random() * (attackerPlayer.deck.length + 1));
+                const randomIndex = Math.floor(random() * (attackerPlayer.deck.length + 1));
                 attackerPlayer.deck.splice(randomIndex, 0, arcaneWisp);
             }
             addCombatLogMessage(state, `<span class="${attackerPlayerIndex === 0 ? 'player-name' : 'enemy-name'}">${attackerPlayer.username}'s</span> <span class="spell-name">Arcane Summoner</span> shuffled two <span class="spell-name">Arcane Wisps</span> into their deck`);
@@ -741,7 +744,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
             const attackerPlayer = state.players[attackerPlayerIndex];
             if (attackerPlayer.hand.length < 10) {
                 const wanderer = new UnitCard(
-                    `wanderer-${Date.now()}`,
+                    uniqueId('wanderer'),
                     'Eternal Wanderer',
                     6,
                     5,
@@ -762,7 +765,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
             const opponent = state.players[attackerPlayerIndex];
             const availableTargets = opponent.field.filter(unit => unit && unit.health > 0);
             if (availableTargets.length > 0) {
-                const randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
+                const randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
                 randomTarget.frozen = true;
                 randomTarget.frozenLastTurn = false;
                 addCombatLogMessage(state, `<span class="${attackerPlayerIndex === 0 ? 'player-name' : 'enemy-name'}">${state.players[attackerPlayerIndex].username}'s</span> <span class="spell-name">Frost Spirit</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
@@ -796,7 +799,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
             if (fieldIndex !== -1) {
                 // Vytvoříme Phoenix Hatchling
                 const hatchling = new UnitCard(
-                    `hatchling-${Date.now()}`,
+                    uniqueId('hatchling'),
                     'Phoenix Hatchling',
                     2,
                     2,
@@ -821,7 +824,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
         if (defender.name === 'Fire Dragon') {
             const defenderPlayer = state.players[1 - attackerPlayerIndex];
             const fireball = new SpellCard(
-                `fireball-${Date.now()}`,
+                uniqueId('fireball'),
                 'Fireball',
                 4,
                 'Deal 6 damage to enemy hero',
@@ -830,7 +833,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
             );
             
             // Vložíme Fireball na náhodnou pozici v balíčku
-            const randomIndex = Math.floor(Math.random() * (defenderPlayer.deck.length + 1));
+            const randomIndex = Math.floor(random() * (defenderPlayer.deck.length + 1));
             defenderPlayer.deck.splice(randomIndex, 0, fireball);
             
             addCombatLogMessage(state, `<span class="${(1 - attackerPlayerIndex) === 0 ? 'player-name' : 'enemy-name'}">${defenderPlayer.username}'s</span> <span class="spell-name">Fire Dragon</span> shuffled a <span class="spell-name">Fireball</span> into their deck`);
@@ -848,7 +851,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
             const defenderPlayer = state.players[1 - attackerPlayerIndex];
             for (let i = 0; i < 2; i++) {
                 const arcaneWisp = new UnitCard(
-                    `wisp-${Date.now()}-${i}`,
+                    uniqueId('wisp'),
                     'Arcane Wisp',
                     1,
                     1,
@@ -858,7 +861,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
                     'uncommon'
                 );
                 // Vložíme Arcane Wisp na náhodnou pozici v balíčku
-                const randomIndex = Math.floor(Math.random() * (defenderPlayer.deck.length + 1));
+                const randomIndex = Math.floor(random() * (defenderPlayer.deck.length + 1));
                 defenderPlayer.deck.splice(randomIndex, 0, arcaneWisp);
             }
             addCombatLogMessage(state, `<span class="${(1 - attackerPlayerIndex) === 0 ? 'player-name' : 'enemy-name'}">${defenderPlayer.username}'s</span> <span class="spell-name">Arcane Summoner</span> shuffled two <span class="spell-name">Arcane Wisps</span> into their deck`);
@@ -869,7 +872,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
             const defenderPlayer = state.players[1 - attackerPlayerIndex];
             if (defenderPlayer.hand.length < 10) {
                 const wanderer = new UnitCard(
-                    `wanderer-${Date.now()}`,
+                    uniqueId('wanderer'),
                     'Eternal Wanderer',
                     6,
                     5,
@@ -919,7 +922,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
         );
         
         if (availableTargets.length > 0) {
-            const randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
+            const randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
             randomTarget.divineShieldProcessed = false;
             randomTarget.hasDivineShield = true;
             addCombatLogMessage(state, `<span class="${attackerPlayerIndex === 0 ? 'player-name' : 'enemy-name'}">${attackerPlayer.username}'s</span> <span class="spell-name">Spirit Guardian</span> gave <span class="buff">Divine Shield</span> to <span class="spell-name">${randomTarget.name}</span>`);
@@ -935,7 +938,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
         );
         
         if (availableTargets.length > 0) {
-            const randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
+            const randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
             randomTarget.divineShieldProcessed = false;
             randomTarget.hasDivineShield = true;
             addCombatLogMessage(state, `<span class="${(1 - attackerPlayerIndex) === 0 ? 'player-name' : 'enemy-name'}">${defenderPlayer.username}'s</span> <span class="spell-name">Spirit Guardian</span> gave <span class="buff">Divine Shield</span> to <span class="spell-name">${randomTarget.name}</span>`);
@@ -946,7 +949,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
     if (attacker.name === 'Arcane Wisp' && attacker.health <= 0) {
         const attackerPlayer = state.players[attackerPlayerIndex];
         if (attackerPlayer.hand.length < 10) {
-            const coin = new SpellCard(`$coin-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`, 'The Coin', 0, 'Gain 1 Mana Crystal', 'coinImage');
+            const coin = new SpellCard(uniqueId('coin'), 'The Coin', 0, 'Gain 1 Mana Crystal', 'coinImage');
             attackerPlayer.hand.push(coin);
             addCombatLogMessage(state, `<span class="${attackerPlayerIndex === 0 ? 'player-name' : 'enemy-name'}">${attackerPlayer.username}'s</span> <span class="spell-name">Arcane Wisp</span> added <span class="spell-name">The Coin</span> to their hand`);
         }
@@ -955,7 +958,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
     if (defender.name === 'Arcane Wisp' && defender.health <= 0) {
         const defenderPlayer = state.players[1 - attackerPlayerIndex];
         if (defenderPlayer.hand.length < 10) {
-            const coin = new SpellCard(`$coin-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`, 'The Coin', 0, 'Gain 1 Mana Crystal', 'coinImage');
+            const coin = new SpellCard(uniqueId('coin'), 'The Coin', 0, 'Gain 1 Mana Crystal', 'coinImage');
             defenderPlayer.hand.push(coin);
             addCombatLogMessage(state, `<span class="${(1 - attackerPlayerIndex) === 0 ? 'player-name' : 'enemy-name'}">${defenderPlayer.username}'s</span> <span class="spell-name">Arcane Wisp</span> added <span class="spell-name">The Coin</span> to their hand`);
         }
@@ -973,7 +976,7 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
         addCombatLogMessage(state, `<span class="${attackerPlayerIndex === 0 ? 'player-name' : 'enemy-name'}">${state.players[attackerPlayerIndex].username}'s</span> <span class="spell-name">Silence Assassin</span> removed <span class="buff">Taunt</span> from <span class="spell-name">${defender.name}</span>`);
     }
 
-    console.log('Konec souboje:', {
+    debugLog('Konec souboje:', {
         attacker: {
             name: attacker.name,
             health: attacker.health,

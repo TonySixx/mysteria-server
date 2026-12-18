@@ -1,5 +1,36 @@
 # Changelog
 
+## [2026-12-18] Noví AI protivníci
+### Přidáno
+- Tři obtížnosti AI: easy (odměna 15 goldů), medium (25) a hard (40)
+- AI plánuje celý tah simulací nad skutečným herním enginem; hard navíc počítá s odpovědí soupeře
+- AI vidí jen to, co by na jejím místě viděl člověk (ne ruku, balíček ani tajné karty soupeře)
+- Balíčky pro všech 6 hrdinů podle pravidel pro hráče, zvlášť pro easy a pro medium/hard
+- Šest postav s vlastním stylem psaní, které reagují v chatu na hru i na zprávy hráče
+- Hand of Fate i ve hrách proti AI, začínající hráč se losuje
+- Testy (`npm test`) a měření síly AI (`npm run ai:arena`)
+
+### Opraveno (platí i pro hry mezi hráči)
+- Mind Copy a Mind Mimic: zkopírovaná tajná karta nešla použít; Mind Copy padalo, když nebylo co kopírovat; Mind Mimic kopíroval i Fate Token
+- Echo Warrior: kopie zamíchaná do balíčku nešla zahrát
+- Spell Breaker: kouzlo, na které po zdražení nezbývala mana, sebralo manu a nic neudělalo
+- Mind Control a Mirror Image: kouzlo, které nešlo seslat, přesto posilovalo jednotky a spotřebovalo Counterspell
+- Phantom Mirage převzal poslední jednotku na stole místo té právě vyložené
+- Explosive Trap: po smrti jiné jednotky mohl útok dokončit někdo jiný
+- Více Mana Collectorů dávalo manu vícekrát, než mělo
+- Blind Assassin zranil Cursed Warriora, i když minul
+- Hand of Fate zmizela po pokusu zahrát kartu, na kterou hráč neměl manu
+- Hellfire hlásil 6 poškození místo 10
+- Balíčky se nemíchaly rovnoměrně
+- Konec hry únavou se nezapsal a hráč nedostal odměnu
+- Po konci hry šlo odměnu získat opakovaně
+- Neplatná zpráva od klienta mohla shodit celý server
+- V chatu se šlo vydávat za jiného hráče
+- Při remíze viděli oba hráči prohru, i když se výhra zapsala prvnímu z nich
+
+### Změněno
+- Server vyžaduje Node 24 (na Node 25 a novějším se knihovna jsonwebtoken nespustí)
+
 ## [Unreleased]
 ### Added
 - Implementována nová herní mechanika tajných karet (secrets)

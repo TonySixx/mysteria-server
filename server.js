@@ -215,7 +215,7 @@ io.on('connection', (socket) => {
         }
     });
 
-    socket.on('startAIGame', async () => {
+    socket.on('startAIGame', async (data) => {
         try {
             console.log('Received startAIGame request from:', socket.id);
             
@@ -230,7 +230,7 @@ io.on('connection', (socket) => {
             }
 
             // Vytvoření AI hry
-            const gameId = await gameManager.createAIGame(socket);
+            const gameId = await gameManager.createAIGame(socket, data?.difficulty);
             console.log('Created AI game with ID:', gameId);
 
             // Aktualizace statusu hráče

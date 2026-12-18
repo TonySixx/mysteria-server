@@ -1,4 +1,5 @@
-const { UnitCard, SpellCard } = require('./CardClasses');
+const { UnitCard, SpellCard, SecretCard } = require('./CardClasses');
+const { random, uniqueId, shuffle, debugLog } = require('./engineUtils');
 
 // Helper funkce pro přidání combat log zprávy
 function addCombatLogMessage(state, message) {
@@ -289,7 +290,7 @@ function startNextTurn(state, nextPlayer) {
                 );
                 
                 if (availableTargets.length > 0) {
-                    const randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
+                    const randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
                     randomTarget.hasDivineShield = true;
                     randomTarget.divineShieldProcessed = false;
                     addCombatLogMessage(newState, `<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Twilight Guardian</span> gave <span class="buff">Divine Shield</span> to <span class="spell-name">${randomTarget.name}</span>`);
@@ -302,7 +303,7 @@ function startNextTurn(state, nextPlayer) {
                 var availableTargets = opponent_local.field.filter(unit => unit &&!unit.frozen);
                 
                 if (availableTargets.length > 0) {
-                    const randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
+                    const randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
                     randomTarget.frozen = true;
                     randomTarget.frozenLastTurn = true;
                     addCombatLogMessage(newState, `<span class="${effect.owner === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Frost Overseer</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
@@ -352,7 +353,7 @@ function startNextTurn(state, nextPlayer) {
                 var owner = newState.players[previousPlayer];
                 if (owner.field.length < 7) {
                     const spirit = new UnitCard(
-                        `spirit-${Date.now()}-${Math.random()}`,
+                        uniqueId('spirit'),
                         'Spirit',
                         1,
                         1,
@@ -392,9 +393,9 @@ function startNextTurn(state, nextPlayer) {
         newState.startTurnEffects.forEach(effect => {
             if (effect.type === 'mana' && effect.owner === nextPlayer) {
                 const currentPlayer = newState.players[nextPlayer];
-                // Najdeme všechny Mana Collector jednotky na poli
+                // Efekt je zařazen zvlášť pro každou jednotku, zpracujeme tedy jen tu jednu
                 currentPlayer.field.forEach(unit => {
-                    if (unit.name === 'Mana Collector') {
+                    if (unit.id === effect.unitId) {
                         const manaGain = unit.attack;
                         currentPlayer.mana = Math.min(10, currentPlayer.mana + manaGain);
                         addCombatLogMessage(newState, `<span class="${nextPlayer === 0 ? 'player-name' : 'enemy-name'}">${currentPlayer.username}'s</span> <span class="spell-name">Mana Collector</span> granted <span class="mana">${manaGain} mana</span>`);
@@ -429,7 +430,7 @@ function startNextTurn(state, nextPlayer) {
             previousPlayerState.hand.splice(handOfFateIndex, 1);
                   // Vytvoříme a přidáme Fate Token
                   const fateToken = new SpellCard(
-                    `fateToken-${Date.now()}`,
+                    uniqueId('fateToken'),
                     'Fate Token',
                     99,
                     'Unplayable. At the start of your next turn, draw a random card from your deck.',
@@ -449,7 +450,7 @@ function startNextTurn(state, nextPlayer) {
             
             // Přidáme náhodnou kartu z balíčku
             if (player.deck.length > 0) {
-                var randomIndex = Math.floor(Math.random() * player.deck.length);
+                var randomIndex = Math.floor(random() * player.deck.length);
                 const bonusCard = player.deck.splice(randomIndex, 1)[0];
                 player.hand.push(bonusCard);
                 addCombatLogMessage(newState, `<span class="${nextPlayer === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Fate Token</span> granted them a random card from their deck`);
@@ -475,7 +476,7 @@ function checkGameOver(state) {
     const player2Dead = newState.players[1]?.hero?.health <= 0;
 
     if (player1Dead || player2Dead) {
-        console.log('Detekován konec hry - životy hrdinů:', {
+        debugLog('Detekován konec hry - životy hrdinů:', {
             player1Health: newState.players[0]?.hero?.health,
             player2Health: newState.players[1]?.hero?.health
         });
@@ -502,7 +503,7 @@ function checkGameOver(state) {
             }
         });
 
-        console.log('Hra končí, stav:', {
+        debugLog('Hra končí, stav:', {
             gameOver: newState.gameOver,
             winner: newState.winner
         });
@@ -539,7 +540,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
             );
             afterEffectFunc = () => {
                 if (availableTargets.length > 0) {
-                    const randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
+                    const randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
                     randomTarget.hasDivineShield = true;
                     randomTarget.divineShieldProcessed = false;
                     addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Spirit Guardian</span> gave <span class="buff">Divine Shield</span> to <span class="spell-name">${randomTarget.name}</span>`);
@@ -561,7 +562,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
     if (unit.name === 'Arcane Wisp' && unit.health <= 0) {
         const player = newState.players[1 - playerIndex];
         if (player.hand.length < 10) {
-            const coin = new SpellCard(`$coin-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`, 'The Coin', 0, 'Gain 1 Mana Crystal', 'coinImage');
+            const coin = new SpellCard(uniqueId('coin'), 'The Coin', 0, 'Gain 1 Mana Crystal', 'coinImage');
             player.hand.push(coin);
             addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Arcane Wisp</span> added <span class="spell-name">The Coin</span> to their hand`);
         }
@@ -598,7 +599,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
             var availableTargets = enemyPlayer.field.filter(unit => unit && unit.health > 0);
             
             if (availableTargets.length > 0) {
-                const randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
+                const randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
                 randomTarget.frozen = true;
                 randomTarget.frozenLastTurn = false;
                 addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Ice Revenant</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
@@ -622,7 +623,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
             if (fieldIndex !== -1) {
                 // Vytvoříme Phoenix Hatchling
                 const hatchling = new UnitCard(
-                    `hatchling-${Date.now()}`,
+                    uniqueId('hatchling'),
                     'Phoenix Hatchling',
                     2,
                     2,
@@ -647,7 +648,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
         if (unit.name === 'Fire Dragon') {
             let owner = opponent;
             const fireball = new SpellCard(
-                `fireball-${Date.now()}`,
+                uniqueId('fireball'),
                 'Fireball',
                 4,
                 'Deal 6 damage to enemy hero',
@@ -656,7 +657,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
             );
             
             // Vložíme Fireball do balíčku vlastníka
-            const randomIndex = Math.floor(Math.random() * (owner.deck.length + 1));
+            const randomIndex = Math.floor(random() * (owner.deck.length + 1));
             owner.deck.splice(randomIndex, 0, fireball);
             
             addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Fire Dragon</span> shuffled a <span class="spell-name">Fireball</span> into their deck`);
@@ -674,7 +675,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
             const player = newState.players[1 - playerIndex];
             for (let i = 0; i < 2; i++) {
                 const arcaneWisp = new UnitCard(
-                    `wisp-${Date.now()}-${i}`,
+                    uniqueId('wisp'),
                     'Arcane Wisp',
                     1,
                     1,
@@ -684,7 +685,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
                     'uncommon'
                 );
                 // Vložíme Arcane Wisp na náhodnou pozici v balíčku
-                const randomIndex = Math.floor(Math.random() * (player.deck.length + 1));
+                const randomIndex = Math.floor(random() * (player.deck.length + 1));
                 player.deck.splice(randomIndex, 0, arcaneWisp);
             }
             addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Arcane Summoner</span> shuffled two <span class="spell-name">Arcane Wisps</span> into their deck`);
@@ -695,7 +696,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
             const player = newState.players[1 - playerIndex];
             if (player.hand.length < 10) {
                 const wanderer = new UnitCard(
-                    `wanderer-${Date.now()}`,
+                    uniqueId('wanderer'),
                     'Eternal Wanderer',
                     6,
                     5,
@@ -714,7 +715,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
             const enemyPlayer = newState.players[playerIndex];
             var availableTargets = enemyPlayer.field.filter(target => target && target.health > 0);
             if (availableTargets.length > 0) {
-                var randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
+                var randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
                 randomTarget.frozen = true;
                 randomTarget.frozenLastTurn = false;
                 addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${unit.name}</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
@@ -734,8 +735,40 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
     return afterEffectFunc;
 }
 
+// Vrátí důvod, proč kouzlo nejde seslat, nebo null
+function getSpellCastError(card, player, opponent) {
+    if (card.name === 'Mind Control') {
+        if (player.field.length >= 7) return 'Your field is full! Cannot take control of enemy minion.';
+        if (!opponent.field.some(unit => unit)) return 'No enemy minions to control!';
+    }
+    if (card.name === 'Mirror Image' && player.field.length >= 7) return 'Your field is full!';
+    return null;
+}
+
+// O kolik many jsou kouzla dražší kvůli soupeřovým Spell Breakerům
+function getSpellTax(opponent) {
+    return opponent.field.filter(unit => unit && unit.name === 'Spell Breaker').length;
+}
+
+// Kopie karty z ruky soupeře. SecretCard dědí ze SpellCard, proto se testuje dřív.
+function copyCard(card) {
+    const id = uniqueId('copy');
+    if (card instanceof UnitCard) {
+        return new UnitCard(id, card.name, card.manaCost, card.attack, card.health, card.effect, card.image, card.rarity);
+    }
+    if (card instanceof SecretCard) {
+        return new SecretCard(id, card.name, card.manaCost, card.effect, card.image, card.rarity, card.triggerType);
+    }
+    return new SpellCard(id, card.name, card.manaCost, card.effect, card.image, card.rarity);
+}
+
+// Hand of Fate a Fate Token kopírovat nejde
+function getCopyableCards(hand) {
+    return hand.filter(card => card.name !== 'Hand of Fate' && card.name !== 'Fate Token');
+}
+
 function handleSpellEffects(card, player, opponent, state, playerIndex) {
-    console.log('Začátek aplikace kouzla:', {
+    debugLog('Začátek aplikace kouzla:', {
         cardName: card.name,
         playerMana: player.mana,
         playerHealth: player.hero.health,
@@ -748,7 +781,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
     player.field.forEach(unit => {
         if (unit.name === 'Arcane Familiar' || unit.name === 'Arcane Protector' || unit.name === 'Mana Wyrm') {
             unit.attack += 1;
-            console.log(`${unit.name} posílen:`, {
+            debugLog(`${unit.name} posílen:`, {
                 unitName: unit.name,
                 newAttack: unit.attack
             });
@@ -794,7 +827,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
         case 'Fireball':
             // Fireball nyní působí pouze 6 poškození nepřátelskému hrdinovi
             opponent.hero.health = Math.max(0, opponent.hero.health - 6);
-            console.log('Fireball zasáhl hrdinu:', {
+            debugLog('Fireball zasáhl hrdinu:', {
                 damage: 6,
                 newHealth: opponent.hero.health
             });
@@ -808,7 +841,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
         case 'Hellfire':
             opponent.hero.health = Math.max(0, opponent.hero.health - 10);
             newState.notification = {
-                message: `Hellfire dealt 6 damage to the ${opponentName}'s hero!`,
+                message: `Hellfire dealt 10 damage to the ${opponentName}'s hero!`,
                 forPlayer: playerIndex
             };
             addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Hellfire</span> dealing <span class="damage">10 damage</span> to ${opponentName}'s hero`);
@@ -829,7 +862,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
             player.hero.health = Math.min(player.hero.health + 8, 30);
             var healAmount = player.hero.health - oldHealth;
 
-            console.log('Healing Touch vyléčil:', {
+            debugLog('Healing Touch vyléčil:', {
                 healAmount,
                 newHealth: player.hero.health
             });
@@ -899,27 +932,11 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
             break;
 
         case 'Mind Control':
-            if (player.field.length >= 7) {
-                newState.notification = {
-                    message: 'Your field is full! Cannot take control of enemy minion.',
-                    forPlayer: playerIndex
-                };
-                return false;
-            }
-
-            // Najdeme všechny dostupné nepřátelské jednotky
+            // Najdeme všechny dostupné nepřátelské jednotky (že nějaké jsou, hlídá getSpellCastError)
             var availableTargets = opponent.field.filter(unit => unit !== null);
 
-            if (availableTargets.length === 0) {
-                newState.notification = {
-                    message: 'No enemy minions to control!',
-                    forPlayer: playerIndex
-                };
-                return false;
-            }
-
             // Vybereme náhodnou jednotku
-            var randomIndex = Math.floor(Math.random() * availableTargets.length);
+            var randomIndex = Math.floor(random() * availableTargets.length);
             const targetUnit = availableTargets[randomIndex];
 
             // Najdeme původní index jednotky v poli protivníka
@@ -1057,18 +1074,11 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
 
         case 'Mirror Image':
             const maxNewImages = Math.min(2, 7 - player.field.length);
-            if (maxNewImages <= 0) {
-                newState.notification = {
-                    message: 'Your field is full!',
-                    forPlayer: playerIndex
-                };
-                return false;
-            }
 
             const mirrorImages = [];
             for (let i = 0; i < maxNewImages; i++) {
                 mirrorImages.push(new UnitCard(
-                    `mirror-${Date.now()}-${i}`,
+                    uniqueId('mirror'),
                     'Mirror Image',
                     0,
                     0,
@@ -1127,7 +1137,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 if (targets.length === 0) break;
 
                 // Vybereme náhodný cíl
-                const target = targets[Math.floor(Math.random() * targets.length)];
+                const target = targets[Math.floor(random() * targets.length)];
                 
                 if (target === opponent.hero) {
                     opponent.hero.health = Math.max(0, opponent.hero.health - 1);
@@ -1171,7 +1181,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 break;
             }
             
-            var randomIndex = Math.floor(Math.random() * opponent.hand.length);
+            var randomIndex = Math.floor(random() * opponent.hand.length);
             const stolenCard = opponent.hand[randomIndex];
             opponent.hand.splice(randomIndex, 1);
             
@@ -1206,49 +1216,16 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
             break;
 
         case 'Mind Copy':
-            if (opponent.hand.length === 0) {
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Copy</span> but opponent's hand was empty`);
+            // Vybereme náhodnou kartu z ruky protivníka, která není Hand of Fate ani Fate Token
+            var validCardsToCopy = getCopyableCards(opponent.hand);
+
+            if (validCardsToCopy.length === 0) {
+                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Copy</span> but there was nothing to copy`);
                 break;
             }
-            
-            // Vybereme náhodnou kartu z ruky protivníka, která není Hand of Fate ani Fate Token
-            var validCardsToCopy = opponent.hand.filter(card => 
-                card.name !== 'Hand of Fate' && card.name !== 'Fate Token'
-            );
-            
-            var randomIndexToCopy = Math.floor(Math.random() * validCardsToCopy.length);
-            const cardToCopy = validCardsToCopy[randomIndexToCopy];
 
             if (player.hand.length < 10) {
-                // Vytvoříme kopii karty s novým ID
-                const copiedCard = cardToCopy instanceof UnitCard ?
-                    new UnitCard(
-                        `copy-${Date.now()}-${Math.random()}`,
-                        cardToCopy.name,
-                        cardToCopy.manaCost,
-                        cardToCopy.attack,
-                        cardToCopy.health,
-                        cardToCopy.effect,
-                        cardToCopy.image,
-                        cardToCopy.rarity
-                    ) : cardToCopy instanceof SpellCard ?
-                    new SpellCard(
-                        `copy-${Date.now()}-${Math.random()}`,
-                        cardToCopy.name,
-                        cardToCopy.manaCost,
-                        cardToCopy.effect,
-                        cardToCopy.image,
-                        cardToCopy.rarity
-                    ) : new SecretCard(
-                        `copy-${Date.now()}-${Math.random()}`,
-                        cardToCopy.name,
-                        cardToCopy.manaCost,
-                        cardToCopy.effect,
-                        cardToCopy.image,
-                        cardToCopy.rarity,
-                        cardToCopy.triggerType
-                    );
-                
+                const copiedCard = copyCard(validCardsToCopy[Math.floor(random() * validCardsToCopy.length)]);
                 player.hand.push(copiedCard);
                 addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Copy</span> and copied a card from opponent's hand`);
             } else {
@@ -1282,7 +1259,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 break;
             }
             
-            var randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
+            var randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
             var afterEffectFunc = handleUnitDamage(randomTarget, 3, opponent, playerIndex, newState);
             if (afterEffectFunc) afterEffectFunc();
             
@@ -1298,7 +1275,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
             [...player.field, ...opponent.field].forEach((unit, index) => {
                 if (unit) {
                     const isDuck = new UnitCard(
-                        `duck-${Date.now()}-${index}`,
+                        uniqueId('duck'),
                         'Duck',
                         1,
                         1,
@@ -1320,7 +1297,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
         case 'Holy Strike':
             var validTargets = opponent.field.filter(unit => unit !== null);
             if (validTargets.length > 0) {
-                var randomTarget = validTargets[Math.floor(Math.random() * validTargets.length)];
+                var randomTarget = validTargets[Math.floor(random() * validTargets.length)];
                 var afterEffectFunc = handleUnitDamage(randomTarget, 2, opponent, playerIndex, newState);
                 if (afterEffectFunc) afterEffectFunc();
                 
@@ -1353,7 +1330,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
         case 'Soothing Return':
             var validTargets = opponent.field.filter(unit => unit !== null);
             if (validTargets.length > 0) {
-                var randomTarget = validTargets[Math.floor(Math.random() * validTargets.length)];
+                var randomTarget = validTargets[Math.floor(random() * validTargets.length)];
                 // Vrátíme kartu do ruky
                 if (opponent.hand.length < 10) {
                     opponent.hand.push(randomTarget);
@@ -1370,7 +1347,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
         case 'Death Touch':
             var validTargets = opponent.field.filter(unit => unit !== null);
             if (validTargets.length > 0) {
-                var randomTarget = validTargets[Math.floor(Math.random() * validTargets.length)];
+                var randomTarget = validTargets[Math.floor(random() * validTargets.length)];
                 // Odstraníme kartu z pole
                 var afterEffectFunc = handleUnitDamage(randomTarget, randomTarget.health, opponent, playerIndex, newState,true);
                 if (afterEffectFunc) afterEffectFunc();             
@@ -1452,7 +1429,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
         player.field = player.field.filter(unit => unit && unit.health > 0);
     });
 
-    console.log('Konec aplikace kouzla');
+    debugLog('Konec aplikace kouzla');
     return checkGameOver(newState);
 }
 
@@ -1473,7 +1450,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex) {
 
         case 'Water Elemental':
             if (opponent.field.length > 0) {
-                const randomIndex = Math.floor(Math.random() * opponent.field.length);
+                const randomIndex = Math.floor(random() * opponent.field.length);
                 const targetUnit = opponent.field[randomIndex];
                 targetUnit.frozen = true;
                 targetUnit.frozenLastTurn = false;
@@ -1532,7 +1509,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex) {
 
         case 'Mirror Entity':
             if (opponent.field.length > 0) {
-                const randomUnit = opponent.field[Math.floor(Math.random() * opponent.field.length)];
+                const randomUnit = opponent.field[Math.floor(random() * opponent.field.length)];
                 card.attack = randomUnit.attack;
                 card.health = randomUnit.health;
                 card.maxHealth = randomUnit.health;
@@ -1560,7 +1537,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex) {
         case 'Spell Seeker':
             const spells = player.deck.filter(card => card.type === 'spell');
             if (spells.length > 0) {
-                const randomSpell = spells[Math.floor(Math.random() * spells.length)];
+                const randomSpell = spells[Math.floor(random() * spells.length)];
                 const spellIndex = player.deck.indexOf(randomSpell);
                 player.deck.splice(spellIndex, 1);
                 if (player.hand.length < 10) {
@@ -1664,7 +1641,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex) {
         case 'Arcane Scholar':
             const arcaneScholarSpells = player.deck.filter(card => card.type === 'spell');
             if (arcaneScholarSpells.length > 0) {
-                const randomSpell = arcaneScholarSpells[Math.floor(Math.random() * arcaneScholarSpells.length)];
+                const randomSpell = arcaneScholarSpells[Math.floor(random() * arcaneScholarSpells.length)];
                 const spellIndex = player.deck.indexOf(randomSpell);
                 player.deck.splice(spellIndex, 1);
                 if (player.hand.length < 10) {
@@ -1902,7 +1879,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex) {
         case 'Frost Warden':
             var availableTargets = opponent.field.filter(unit => unit);
             if (availableTargets.length > 0) {
-                const randomTarget = availableTargets[Math.floor(Math.random() * availableTargets.length)];
+                const randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
                 randomTarget.frozen = true;
                 randomTarget.frozenLastTurn = false;
                 addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Frost Warden</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
@@ -1911,7 +1888,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex) {
 
         case 'Chaos Lord':
             if (player.hand.length > 0) {
-                const randomIndex = Math.floor(Math.random() * player.hand.length);
+                const randomIndex = Math.floor(random() * player.hand.length);
                 const discardedCard = player.hand.splice(randomIndex, 1)[0];
                 addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Chaos Lord</span> discarded <span class="spell-name">${discardedCard.name}</span>`);
             }
@@ -1950,7 +1927,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex) {
             const emptySpaces = 7 - player.field.length;
             for (let i = 0; i < emptySpaces; i++) {
                 const recruit = new UnitCard(
-                    `recruit-${Date.now()}-${i}`,
+                    uniqueId('recruit'),
                     'Recruit',
                     1,
                     1,
@@ -1967,42 +1944,10 @@ function handleUnitEffects(card, player, opponent, state, playerIndex) {
             break;
 
         case 'Mind Mimic':
-            if (opponent.hand.length > 0) {
-                const randomIndex = Math.floor(Math.random() * opponent.hand.length);
-                const cardToCopy = opponent.hand[randomIndex];
-                
-                if (player.hand.length < 10) {
-                    // Vytvoříme kopii karty s novým ID
-                    const copiedCard = cardToCopy instanceof UnitCard ?
-                        new UnitCard(
-                            `copy-${Date.now()}-${Math.random()}`,
-                            cardToCopy.name,
-                            cardToCopy.manaCost,
-                            cardToCopy.attack,
-                            cardToCopy.health,
-                            cardToCopy.effect,
-                            cardToCopy.image,
-                            cardToCopy.rarity
-                        ) : cardToCopy instanceof SpellCard ?
-                        new SpellCard(
-                            `copy-${Date.now()}-${Math.random()}`,
-                            cardToCopy.name,
-                            cardToCopy.manaCost,
-                            cardToCopy.effect,
-                            cardToCopy.image,
-                            cardToCopy.rarity
-                        ) : new SecretCard(
-                            `copy-${Date.now()}-${Math.random()}`,
-                            cardToCopy.name,
-                            cardToCopy.manaCost,
-                            cardToCopy.effect,
-                            cardToCopy.image,
-                            cardToCopy.rarity,
-                            cardToCopy.triggerType
-                        );
-                    player.hand.push(copiedCard);
-                    addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Mind Mimic</span> copying a card from opponent's hand`);
-                }
+            var mimicTargets = getCopyableCards(opponent.hand);
+            if (mimicTargets.length > 0 && player.hand.length < 10) {
+                player.hand.push(copyCard(mimicTargets[Math.floor(random() * mimicTargets.length)]));
+                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Mind Mimic</span> copying a card from opponent's hand`);
             }
             break;
 
@@ -2153,9 +2098,9 @@ function handleUnitEffects(card, player, opponent, state, playerIndex) {
             
             // Echo Warrior efekt
             case 'Echo Warrior':
-            const echoWarriorCopy = { ...card };
-            echoWarriorCopy.id = `echo-${Date.now()}-${Math.random()}`;
-            const randomIndex = Math.floor(Math.random() * (player.deck.length + 1));
+            // Musí to být opravdová UnitCard v základní podobě, obyčejný objekt by nešel zahrát
+            const echoWarriorCopy = new UnitCard(uniqueId('echo'), card.name, card.manaCost, card.attack, card.health, card.effect, card.image, card.rarity);
+            const randomIndex = Math.floor(random() * (player.deck.length + 1));
             player.deck.splice(randomIndex, 0, echoWarriorCopy);
             addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Echo Warrior</span> shuffled a copy of itself into their deck`);
             break;
@@ -2163,7 +2108,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex) {
         // Chaos Imp efekt
         case 'Chaos Imp':
             if (player.hand.length > 0) {
-                const randomCardIndex = Math.floor(Math.random() * player.hand.length);
+                const randomCardIndex = Math.floor(random() * player.hand.length);
                 const destroyedCard = player.hand.splice(randomCardIndex, 1)[0];
                 addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Chaos Imp</span> destroyed <span class="spell-name">${destroyedCard.name}</span> from their hand`);
             }
@@ -2190,13 +2135,14 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
     }
     // Pokud hráč zahrál jinou kartu než Hand of Fate ve svém prvním tahu,
     // odstraníme Hand of Fate z jeho ruky a přidáme Fate Token
-    else if (player.maxMana === 1) {
+    // (nezdařený pokus o kartu, na kterou nemá manu, se nepočítá)
+    else if (player.maxMana === 1 && player.mana >= card.manaCost) {
         const handOfFateIndex = player.hand.findIndex(c => c.name === 'Hand of Fate');
         if (handOfFateIndex !== -1) {
             player.hand.splice(handOfFateIndex, 1);
             addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Hand of Fate</span> was transformed into a <span class="spell-name">Fate Token</span>`);
             const fateToken = new SpellCard(
-                `fateToken-${Date.now()}`,
+                uniqueId('fateToken'),
                 'Fate Token',
                 99,
                 'At the start of your next turn, draw a random card from your deck.',
@@ -2286,38 +2232,28 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
         
         return checkGameOver(stateWithEffects);
     } else if (card instanceof SpellCard) {
-        // Nejdřív odečteme manu pro všechna kouzla kromě Mana Surge
-        if (card.name !== 'Mana Surge') {
-            player.mana -= card.manaCost;
+        // Vše ověříme dřív, než hráč zaplatí a než na kouzlo zareagují tajné karty
+        // a jednotky. Jinak by nesesílatelné kouzlo stálo manu nebo zdarma
+        // posilovalo jednotky, které reagují na seslání.
+        const extraCost = getSpellTax(opponent);
+        let castError = getSpellCastError(card, player, opponent);
+        if (!castError && player.mana < card.manaCost + extraCost) {
+            castError = `Spell costs ${extraCost} more due to enemy Spell Breaker!`;
+        }
+        if (castError) {
+            return {
+                ...newState,
+                notification: {
+                    message: castError,
+                    forPlayer: playerIndex
+                }
+            };
         }
 
+        // Mana Surge doplňuje manu na maximum, její cena se proto neodečítá
+        player.mana -= extraCost + (card.name === 'Mana Surge' ? 0 : card.manaCost);
 
-        // Před aplikací kouzla zkontrolujeme Spirit Healer efekt
         const spiritHealers = player.field.filter(unit => unit.name === 'Spirit Healer');
-
-
-        // Kontrola Spell Breaker efektuv
-        var extraCost = 0;
-        const spellBreakers = opponent.field.filter(unit => unit.name === 'Spell Breaker');
-        if (spellBreakers.length > 0) {
-            extraCost = spellBreakers.length; // Každý Spell Breaker zvyšuje cenu o 1
-            const totalCost = card.manaCost + extraCost;
-            console.log('Spell Breaker efekt:', {
-                extraCost,
-                totalCost
-            });
-            if (player.mana < extraCost) {
-                return {
-                    ...newState,
-                    notification: {
-                        message: `Spell costs ${extraCost} more due to enemy Spell Breaker!`,
-                        forPlayer: playerIndex
-                    }
-                };
-            }
-            // Odečteme extra manu za Spell Breaker efekt
-            player.mana -= extraCost;
-        }
 
         let {updatedState, shouldContinue} = checkAndActivateSecrets(newState, 'spell_played', {
             playerIndex,
@@ -2333,18 +2269,11 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
         const spellResult = handleSpellEffects(card, player, opponent, updatedState, playerIndex);
 
         // Po úspěšném seslání kouzla aplikujeme efekt Spirit Healera
-        if (spellResult !== false && spiritHealers.length > 0) {
+        if (spiritHealers.length > 0) {
             var healAmount = 2 * spiritHealers.length;
             player.hero.health = Math.min(30, player.hero.health + healAmount);
 
             addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Spirit Healer</span> restored <span class="heal">${healAmount} health</span>`);
-        }
-
-        if (spellResult === false) {
-            if (card.name !== 'Mana Surge') {
-                player.mana += card.manaCost + extraCost; // Vrátíme manu pokud se kouzlo nepovedlo
-            }
-            return newState;
         }
 
         player.hand.splice(cardIndex, 1);
@@ -2356,7 +2285,7 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
 
 // Přidáme novou funkci pro použití hrdinské schopnosti
 function useHeroAbility(state, playerIndex) {
-    console.log('Začátek useHeroAbility:', {
+    debugLog('Začátek useHeroAbility:', {
         playerIndex,
         currentMana: state.players[playerIndex].mana,
         heroType: state.players[playerIndex].hero.id,
@@ -2367,7 +2296,7 @@ function useHeroAbility(state, playerIndex) {
     const player = newState.players[playerIndex];
     const opponent = newState.players[1 - playerIndex];
 
-    console.log('Kontrola podmínek:', {
+    debugLog('Kontrola podmínek:', {
         hasHero: !!player.hero,
         hasUsedAbility: player.hero?.hasUsedAbility,
         currentMana: player.mana,
@@ -2377,7 +2306,7 @@ function useHeroAbility(state, playerIndex) {
 
     // Kontroly
     if (!player.hero || player.hero.hasUsedAbility) {
-        console.log('Schopnost nelze použít - již byla použita nebo chybí hrdina');
+        debugLog('Schopnost nelze použít - již byla použita nebo chybí hrdina');
         return {
             ...newState,
             notification: {
@@ -2388,7 +2317,7 @@ function useHeroAbility(state, playerIndex) {
     }
 
     if (player.mana < player.hero.abilityCost) {
-        console.log('Schopnost nelze použít - nedostatek many');
+        debugLog('Schopnost nelze použít - nedostatek many');
         return {
             ...newState,
             notification: {
@@ -2425,7 +2354,7 @@ function useHeroAbility(state, playerIndex) {
         case 4: // Defender
             const availableMinions = player.field.filter(unit => unit && !unit.hasTaunt);
             if (availableMinions.length > 0) {
-                const randomMinion = availableMinions[Math.floor(Math.random() * availableMinions.length)];
+                const randomMinion = availableMinions[Math.floor(random() * availableMinions.length)];
                 randomMinion.hasTaunt = true;
                 addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Protect</span> giving <span class="buff">Taunt</span> to <span class="spell-name">${randomMinion.name}</span>`);
             } else {
@@ -2435,7 +2364,7 @@ function useHeroAbility(state, playerIndex) {
         case 5: // Warrior
             const availableMinionsBuff = player.field.filter(unit => unit);
             if (availableMinionsBuff.length > 0) {
-                const randomMinion = availableMinionsBuff[Math.floor(Math.random() * availableMinionsBuff.length)];
+                const randomMinion = availableMinionsBuff[Math.floor(random() * availableMinionsBuff.length)];
                 randomMinion.attack += 1;
                 if (randomMinion.baseAttack !== undefined) {
                     randomMinion.baseAttack += 1;
@@ -2448,7 +2377,7 @@ function useHeroAbility(state, playerIndex) {
         case 6: // Frost Mage
             const availableMinionsFrost = opponent.field.filter(unit => unit);
             if (availableMinionsFrost.length > 0) {
-                const randomMinion = availableMinionsFrost[Math.floor(Math.random() * availableMinionsFrost.length)];
+                const randomMinion = availableMinionsFrost[Math.floor(random() * availableMinionsFrost.length)];
                 randomMinion.frozen = true;
                 addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Frost Nova</span> freezing <span class="spell-name">${randomMinion.name}</span>`);
             } else {
@@ -2456,7 +2385,7 @@ function useHeroAbility(state, playerIndex) {
             }
             break;
         default:
-            console.log('Neznámý hrdina ID:', player.hero.id);
+            debugLog('Neznámý hrdina ID:', player.hero.id);
             return newState;
     }
 
@@ -2477,13 +2406,7 @@ function handleHandOfFate(state, playerIndex) {
     // Vrátíme všechny ostatní karty do balíčku
     const nonCoinCards = player.hand.filter(card => card.name !== 'The Coin');
     const cardCount = nonCoinCards.length;
-    player.deck.push(...nonCoinCards);
-    
-    // Zamícháme balíček
-    for (let i = player.deck.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [player.deck[i], player.deck[j]] = [player.deck[j], player.deck[i]];
-    }
+    player.deck = shuffle([...player.deck, ...nonCoinCards]);
     
     // Vyprázdníme ruku a vrátíme The Coin
     player.hand = [...coinCards];
@@ -2508,8 +2431,10 @@ module.exports = {
     handleUnitEffects,
     addCombatLogMessage,
     useHeroAbility,
-    checkAndActivateSecrets,  // Přidáme čárku
-    updateAncientColossusManaCost  // Přidáme export
+    checkAndActivateSecrets,
+    updateAncientColossusManaCost,
+    getSpellCastError,
+    getSpellTax
 };
 
 // Přidám novou funkci pro kontrolu a aktivaci tajných karet
@@ -2633,7 +2558,7 @@ function checkAndActivateSecrets(state, triggerType, data) {
                 if (opponent.field.length < 7) {
                     const { UnitCard } = require('./CardClasses');
                     const ambusher = new UnitCard(
-                        `ambusher-${Date.now()}`,
+                        uniqueId('ambusher'),
                         'Ambusher',
                         0,
                         3,
@@ -2667,7 +2592,8 @@ function checkAndActivateSecrets(state, triggerType, data) {
 
         case 'Phantom Mirage':
             if (triggerType === 'unit_played') {
-                const playedUnit = player.field[player.field.length - 1];
+                // Jednotka mohla být vyložena kamkoliv, nejen na konec pole
+                const playedUnit = data.card;
                 if (playedUnit) {
                     // Přemístíme jednotku na pole protihráče a označíme ji pro návrat zpět
                     const unitIndex = player.field.indexOf(playedUnit);
