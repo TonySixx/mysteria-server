@@ -1,7 +1,10 @@
 // shared/game/CardClasses.js
+const { createInstanceId } = require('./events');
 
 class Card {
     constructor(id, name, manaCost, effect, image, rarity) {
+        // Stálá identita karty pro klienta (ruka -> stůl -> hřbitov), viz docs/PROTOCOL.md
+        this.instanceId = createInstanceId();
         this.id = id;
         this.name = name;
         this.manaCost = manaCost;

@@ -48,6 +48,8 @@ function cloneState(state) {
         endTurnEffects: [],
         startTurnEffects: [],
         combatLogMessages: SILENT_LOG,
+        // Simulace nesmí zapisovat do událostí skutečné hry
+        eventLog: null,
         notification: null,
         animation: null,
         secretAnimation: null
@@ -103,7 +105,8 @@ function createWorld(game, playerIndex, catalog, rng) {
         deadMinionsCount: game.deadMinionsCount || 0,
         endTurnEffects: [],
         startTurnEffects: [],
-        combatLogMessages: SILENT_LOG
+        combatLogMessages: SILENT_LOG,
+        eventLog: null
     };
 }
 

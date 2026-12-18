@@ -203,9 +203,10 @@ io.on('connection', (socket) => {
     });
 
     // Přidáme handler pro reconnect
-    socket.on('attemptReconnect', async () => {
+    // data.lastEventSeq: poslední událost, kterou klient zpracoval (nepovinné, viz docs/PROTOCOL.md)
+    socket.on('attemptReconnect', async (data) => {
         try {
-            const reconnected = await gameManager.handleReconnect(socket, socket.userId);
+            const reconnected = await gameManager.handleReconnect(socket, socket.userId, data?.lastEventSeq);
             if (!reconnected) {
                 socket.emit('reconnectFailed');
             }

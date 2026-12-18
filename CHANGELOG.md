@@ -1,5 +1,26 @@
 # Changelog
 
+## [2026-12-19] Události pro klienta 2.0 a vzdání hry
+### Přidáno
+- S každým stavem hry server posílá seřazený seznam událostí: zahrání karty, vyvolání jednotky, útok, zásah, léčení, smrt, spuštění schopnosti, tajné karty, lízání, změny many a další, v přesném pořadí, jak je engine vyhodnotil. Nový klient podle nich vykresluje každou akci přímo na stole
+- Události nesou výsledné hodnoty (zdraví, útok, mana, velikost balíčku), takže z předchozího stavu a událostí vyjde přesně nový stav
+- Každá karta má stálé `instanceId`, které se nemění mezi rukou, stolem a hřbitovem; má ho i rub soupeřovy karty v ruce
+- Události i stav vidí každý hráč ze svého pohledu (`self` / `opponent`) a neprozradí soupeřovu ruku, balíček, lízané karty ani neodhalené tajné karty
+- Číslování událostí (`seq`): po výpadku pošle `attemptReconnect` a nová zpráva `resync` jen to, co klientovi chybí
+- Vzdání hry (`surrender`) ve hře mezi hráči i proti AI, i během soupeřova tahu; výsledek, statistiky a odměny se zapíšou jednou, stejně jako u každého jiného konce hry
+- Konec hry nese důvod (`heroDefeated`, `surrender`, `disconnect`) a u vzdání i to, kdo se vzdal
+- Kouzla, schopnosti hrdinů, schopnosti jednotek a tajné karty uvádějí, koho zasáhly (`targets`), i když cíl vybrala náhoda. `playCard` a `useHeroAbility` už přijmou nepovinný cíl (`target`) pro budoucí vybírání cílů; zatím ho server ignoruje
+- Popis celého protokolu v `docs/PROTOCOL.md`
+- Testy: z událostí se skládá stav po každé akci ve 120 hrách s náhodnými balíčky, pořadí v typických situacích, skryté informace, obnovení po výpadku a vzdání hry
+
+### Opraveno
+- Po konci hry dostal klient nejdřív stav před poslední akcí a až potom konečný; teď přijde jen konečný stav, i se správně otočenou animací pro druhého hráče
+- Neodhalená tajná karta soupeře prozrazovala ve stavu své interní id
+- Konečný stav hry se pošle, i když se nepovede zápis výsledku do databáze
+
+### Změněno
+- Stará pole stavu (`animation`, `combatLogMessages`, `notification`, `winner`) zůstávají beze změny, současný klient funguje dál
+
 ## [2026-12-18] Noví AI protivníci
 ### Přidáno
 - Tři obtížnosti AI: easy (odměna 15 goldů), medium (25) a hard (40)

@@ -7,6 +7,8 @@ const { createClient } = require('@supabase/supabase-js');
 const AIOpponent = require('./game/ai/AIOpponent');
 const { getSignature } = require('./game/ai/simulator');
 const { HUMAN, AI } = require('./game/ai/seats');
+const { EventLog, SIDES } = require('./game/events');
+const { createPlayerView } = require('./game/playerView');
 
 const CHAT_MAX_LENGTH = 200;
 
@@ -218,7 +220,10 @@ class GameManager {
             startTurnEffects: [],
             combatLogMessages: [],
             deadMinionsCount: 0,  // Přidáme počítadlo mrtvých minionů
+            turnNumber: 1,
+            eventLog: new EventLog()
         };
+        this.recordGameStart(gameState);
 
         this.games.set(gameId, gameState);
         this.setupGameListeners(gameId, player1Socket, 0);
@@ -377,7 +382,7 @@ class GameManager {
             if (attacker && attacker.hasAttacked) {
                 console.log('Jednotka již útočila v tomto kole');
                 socket.emit('gameState', {
-                    ...this.createPlayerView(game, playerIndex),
+                    ...this.viewWithEvents(game, playerIndex),
                     notification: {
                         message: 'Tato jednotka již v tomto kole útočila!',
                         forPlayer: playerIndex
@@ -424,6 +429,17 @@ class GameManager {
         socket.on('endTurn', () => {
             console.log(`Hráč ${socket.id} končí tah`);
             this.handleEndTurn(gameId, playerIndex);
+        });
+
+        // Hráč se vzdává; hra končí hned a vyhrává soupeř
+        socket.on('surrender', () => {
+            console.log(`Hráč ${socket.id} se vzdává ve hře ${gameId}`);
+            this.handleSurrender(gameId, playerIndex);
+        });
+
+        // Klient zjistil, že mu chybí události, a chce je poslat znovu
+        socket.on('resync', (data) => {
+            this.handleResync(gameId, playerIndex, socket, data);
         });
 
         socket.on('disconnect', () => {
@@ -475,7 +491,7 @@ class GameManager {
         game.players.forEach((player, index) => {
             if (player.socket.isAI) return;
 
-            const playerView = this.createPlayerView(game, index);
+            const playerView = this.viewWithEvents(game, index);
 
             // Přidáme animační data, pokud existují
             if (game.animation) {
@@ -505,69 +521,56 @@ class GameManager {
         game.secretAnimation = null;
     }
 
+    // Stav hry z pohledu hráče, bez událostí (viz game/playerView.js)
     createPlayerView(game, playerIndex) {
-        const player = game.players[playerIndex];
-        const opponent = game.players[1 - playerIndex];
+        return createPlayerView(game, playerIndex);
+    }
 
-        // Filtrujeme notifikace podle toho, komu jsou určeny
-        let notification = null;
-        if (game.notification) {
-            // Pokud je notifikace objekt s určením pro konkrétního hráče
-            if (typeof game.notification === 'object') {
-                if (game.notification.forPlayer === playerIndex) {
-                    notification = game.notification.message;
-                }
-            } else {
-                // Pokud je notifikace string, zobrazí se oběma hráčům
-                notification = game.notification;
-            }
-        }
+    // Stav hry s událostmi, které hráč ještě nedostal
+    viewWithEvents(game, playerIndex) {
+        const view = createPlayerView(game, playerIndex);
+        if (game.eventLog) view.events = game.eventLog.take(playerIndex);
+        return view;
+    }
 
-        return {
-            gameId: game.gameId,
-            currentPlayer: game.currentPlayer,
-            turn: game.turn,
-            gameOver: game.gameOver,
-            winner: game.winner,
-            playerIndex,
-            player: {
-                hero: player.hero,
-                hand: player.hand,
-                field: player.field,
-                deck: player.deck.length,
-                mana: player.mana,
-                maxMana: player.maxMana,
-                username: player.username,
-                secrets: player.secrets
-            },
-            opponent: {
-                hero: opponent.hero,
-                hand: Array(opponent.hand.length).fill().map(() => ({
-                    id: Math.random().toString(36).substr(2, 9),
-                    type: 'unknown',
-                    isHidden: true,
-                    name: 'Hidden Card',
-                    manaCost: 0
-                })),
-                field: opponent.field,
-                deckSize: opponent.deck.length,
-                mana: opponent.mana,
-                maxMana: opponent.maxMana,
-                username: opponent.username,
-                secrets: opponent.secrets.map(secret => ({
-                    id: secret.id,
-                    type: 'secret',
-                    isSecret: true,
-                    isRevealed: secret.isRevealed,
-                    triggerType: secret.isRevealed ? secret.triggerType : null,
-                    name: secret.isRevealed ? secret.name : 'Secret',
-                    image: secret.isRevealed ? secret.image : 'secretCard'
-                }))
-            },
-            notification: notification,
-            combatLogMessages: game.combatLogMessages || [],
-            animation: game.animation,
-        };
+    // Úvodní události hry: kdo začíná a první tah
+    recordGameStart(game) {
+        game.eventLog.push('gameStarted', { firstPlayer: SIDES[game.currentPlayer] });
+        game.eventLog.push('turnStarted', { player: SIDES[game.currentPlayer], turnNumber: 1 });
+    }
+
+    // Události od lastEventSeq dál, pokud je to číslo, které hráč mohl dostat; jinak žádné
+    // (klient pak převezme celý stav). Kurzor hráče se posune na konec.
+    eventsSince(game, playerIndex, lastEventSeq) {
+        if (!game.eventLog) return [];
+        const log = game.eventLog;
+        const valid = Number.isInteger(lastEventSeq) && lastEventSeq >= 0 && lastEventSeq <= log.head;
+        const events = valid ? log.since(lastEventSeq, playerIndex) : [];
+        log.cursors[playerIndex] = log.head;
+        return events;
+    }
+
+    // Znovu poslání stavu a chybějících událostí na žádost klienta
+    handleResync(gameId, playerIndex, socket, data) {
+        const game = this.games.get(gameId);
+        if (!game) return;
+        const view = createPlayerView(game, playerIndex);
+        view.events = this.eventsSince(game, playerIndex, data?.lastEventSeq);
+        socket.emit('gameState', view);
+    }
+
+    // Vzdání hry: stejný konec jako každý jiný, vítězem je soupeř
+    handleSurrender(gameId, playerIndex) {
+        const game = this.games.get(gameId);
+        if (!game || game.gameOver || game.resultRecorded) return;
+        if (playerIndex !== 0 && playerIndex !== 1) return;
+        const winnerIndex = 1 - playerIndex;
+        console.log(`Hráč ${playerIndex} se ve hře ${gameId} vzdal`);
+        return this.handleGameEnd(gameId, game.players[winnerIndex].socket.userId, false, {
+            reason: 'surrender',
+            surrenderedBy: playerIndex,
+            winnerIndex
+        });
     }
 
     // Zpracování herních akcí
@@ -732,15 +735,22 @@ class GameManager {
         finalState.animation = game.animation;
 
         // Remíza se počítá jako výhra prvního hráče, stejně to musí vidět i klient
-        if (finalState.winner === 'draw') {
+        const draw = finalState.winner === 'draw';
+        if (draw) {
             finalState.winner = 0;
         }
         console.log('Hra skončila, vítěz:', finalState.winner);
 
-        await this.handleGameEnd(gameId, game.players[finalState.winner].socket.userId);
+        // Konečný stav se uloží, aby ho handleGameEnd rozeslal (dřív se posílal
+        // nejdřív stav před poslední akcí a teprve pak konečný)
+        if (this.games.get(gameId) === game) {
+            this.games.set(gameId, finalState);
+        }
 
-        game.players.forEach((player, index) => {
-            player.socket.emit('gameState', this.createPlayerView(finalState, index));
+        await this.handleGameEnd(gameId, finalState.players[finalState.winner].socket.userId, false, {
+            reason: 'heroDefeated',
+            winnerIndex: finalState.winner,
+            draw
         });
     }
 
@@ -794,7 +804,8 @@ class GameManager {
     // Přidáme metodu pro zpracování timeoutu hry
     handleGameTimeout(gameId, playerIndex) {
         const game = this.games.get(gameId);
-        if (!game) return;
+        // Hra mezitím skončila jinak (třeba vzdáním); nic dalšího se neposílá
+        if (!game || game.gameOver) return;
 
         // Zkontrolujeme, zda jsou oba hráči odpojeni
         const bothDisconnected = game.players.every(player => 
@@ -807,7 +818,7 @@ class GameManager {
         } else {
             const winner = 1 - playerIndex;
             // Ukončíme hru ve prospěch připojeného hráče
-            this.handleGameEnd(gameId, game.players[winner].socket.userId,true);
+            this.handleGameEnd(gameId, game.players[winner].socket.userId, true, { reason: 'disconnect', winnerIndex: winner });
             
             // Informujeme připojeného hráče
             const opponent = game.players[winner];
@@ -831,7 +842,8 @@ class GameManager {
     }
 
     // Přidáme metodu pro reconnect
-    async handleReconnect(socket, userId) {
+    // lastEventSeq: poslední událost, kterou klient zpracoval (nepovinné)
+    async handleReconnect(socket, userId, lastEventSeq) {
         const disconnectInfo = this.disconnectedPlayers.get(userId);
         if (!disconnectInfo) return false;
 
@@ -852,9 +864,11 @@ class GameManager {
         if (opponent && opponent.socket) {
             opponent.socket.emit('opponentReconnected');
         }
+        const gameState = createPlayerView(game, playerIndex);
+        gameState.events = this.eventsSince(game, playerIndex, lastEventSeq);
         socket.emit('reconnectedToGame', {
             gameId,
-            gameState: this.createPlayerView(game, playerIndex)
+            gameState
         });
 
         return true;
@@ -874,7 +888,8 @@ class GameManager {
         console.log(`Hráč ${socket.id} zrušil hledání. Počet hledajících: ${this.searchingPlayers.size}`);
     }
 
-    async handleGameEnd(gameId, winnerId,endedByDisconnect) {
+    // details: { reason: 'heroDefeated' | 'surrender' | 'disconnect', winnerIndex, surrenderedBy, draw }
+    async handleGameEnd(gameId, winnerId, endedByDisconnect, details = {}) {
         const game = this.games.get(gameId);
         // Výsledek se smí zapsat jen jednou, jinak by šlo odměnu získat opakovaně
         if (!game || game.resultRecorded) return;
@@ -883,7 +898,19 @@ class GameManager {
         try {
             // Nastavíme gameOver před zpracováním konce hry
             game.gameOver = true;
-            game.winner = game.players.findIndex(p => p.socket.userId === winnerId);
+            game.winner = Number.isInteger(details.winnerIndex)
+                ? details.winnerIndex
+                : game.players.findIndex(p => p.socket.userId === winnerId);
+            game.endReason = details.reason || 'heroDefeated';
+            game.surrenderedBy = Number.isInteger(details.surrenderedBy) ? details.surrenderedBy : null;
+            if (game.eventLog) {
+                game.eventLog.push('gameOver', {
+                    winner: SIDES[game.winner],
+                    reason: game.endReason,
+                    surrenderedBy: game.surrenderedBy === null ? null : SIDES[game.surrenderedBy],
+                    ...(details.draw ? { draw: true } : {})
+                });
+            }
 
             // Rozdělíme logiku pro PvP a AI hry
             if (game.isAIGame) {
@@ -891,14 +918,13 @@ class GameManager {
             } else {
                 await this.handlePvPGameEnd(game, winnerId,endedByDisconnect);
             }
-
-            // Odešleme finální stav hry
-            this.broadcastGameState(gameId);
             console.log('Úspěšně zpracován konec hry');
 
         } catch (error) {
             console.error('Error handling game end:', error);
         } finally {
+            // Odešleme finální stav hry (i když zápis výsledku selhal)
+            this.broadcastGameState(gameId);
             // Počkáme 5 sekund před vyčištěním
             setTimeout(() => this.removeGame(gameId), 5000);
         }
@@ -1323,8 +1349,11 @@ class GameManager {
                 combatLogMessages: [],
                 deadMinionsCount: 0,
                 isAIGame: true,
-                ai
+                ai,
+                turnNumber: 1,
+                eventLog: new EventLog()
             });
+            this.recordGameStart(this.games.get(gameId));
             this.setupGameListeners(gameId, playerSocket, HUMAN);
             console.log(`Hra proti AI ${gameId}: ${ai.name}, obtížnost ${ai.difficulty}`);
 
