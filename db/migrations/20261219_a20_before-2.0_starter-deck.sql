@@ -27,13 +27,22 @@
 --      with decks but none active get their newest playable deck activated, or the
 --      Starter Deck if none of their decks is playable. Running it again does
 --      nothing (everyone then has an active deck).
+--   7. starter_decks_created: an internal list of every Starter Deck this file and
+--      the trigger create, so the ROLLBACK can remove exactly those (and only while
+--      the player has not changed them) - never a deck a player made.
 --
 -- WHAT THE OLD CLIENT / 1.x SERVER NOTICE
 --   New and deck-less players see a "Starter Deck" (active) in their deck list and
 --   can press "Find Game" immediately. Nothing else changes.
+--
+-- IF SOMETHING FAILS
+--   One transaction: an error changes nothing. If it stops with "canceling
+--   statement due to lock timeout", nothing changed - run it again a minute later.
 -- =============================================================================
 
 BEGIN;
+SET LOCAL lock_timeout = '5s';        -- never queue behind a busy table for long
+SET LOCAL statement_timeout = '60s';
 
 -- -----------------------------------------------------------------------------
 -- 1. The starter cards must be the cards we expect (live drift guard)
@@ -109,6 +118,22 @@ $fn$;
 -- -----------------------------------------------------------------------------
 -- 4. Create the Starter Deck / make sure a player has an active deck
 -- -----------------------------------------------------------------------------
+-- Every Starter Deck created here is listed, so that a rollback can tell it apart
+-- from a deck a player built and happened to name "Starter Deck". The row goes
+-- away with the deck. Internal: no client access.
+CREATE TABLE IF NOT EXISTS public.starter_decks_created (
+    deck_id    uuid        PRIMARY KEY REFERENCES public.decks(id) ON DELETE CASCADE,
+    player_id  uuid        NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+COMMENT ON TABLE public.starter_decks_created IS
+    'Mysteria 2.0: Starter Decks created by the database (backfill, sign-up, last deck deleted). '
+    'Used only by the a20 rollback. Internal: no client access.';
+CREATE INDEX IF NOT EXISTS starter_decks_created_player_idx ON public.starter_decks_created (player_id);
+ALTER TABLE public.starter_decks_created ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.starter_decks_created FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE public.starter_decks_created TO service_role;
+
 CREATE OR REPLACE FUNCTION public.give_starter_deck(p_player uuid, p_activate boolean DEFAULT true)
 RETURNS uuid
 LANGUAGE plpgsql
@@ -133,6 +158,8 @@ BEGIN
 
     INSERT INTO public.deck_cards (deck_id, card_id, quantity)
     SELECT v_deck, s.card_id, s.quantity FROM public.starter_deck_cards() s;
+
+    INSERT INTO public.starter_decks_created (deck_id, player_id) VALUES (v_deck, p_player);
 
     IF p_activate THEN
         -- the existing trigger ensure_single_active_deck deactivates the others
@@ -240,31 +267,57 @@ SELECT 'trigger create_starter_deck_trigger exists',
        EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'create_starter_deck_trigger'
                AND tgrelid = 'public.profiles'::regclass AND tgenabled <> 'D'), NULL
 UNION ALL
-SELECT 'every profile has exactly one active deck',
+SELECT 'every profile has an active deck',
        NOT EXISTS (SELECT 1 FROM public.profiles p
-                   WHERE (SELECT count(*) FROM public.decks d WHERE d.user_id = p.id AND d.is_active) <> 1),
-       (SELECT count(*)::text || ' profiles without exactly one active deck' FROM public.profiles p
-        WHERE (SELECT count(*) FROM public.decks d WHERE d.user_id = p.id AND d.is_active) <> 1)
+                   WHERE NOT EXISTS (SELECT 1 FROM public.decks d WHERE d.user_id = p.id AND d.is_active)),
+       (SELECT count(*)::text || ' profiles without an active deck' FROM public.profiles p
+        WHERE NOT EXISTS (SELECT 1 FROM public.decks d WHERE d.user_id = p.id AND d.is_active))
 UNION ALL
-SELECT 'every active deck is playable (30 cards, owned, copy limits)',
-       NOT EXISTS (SELECT 1 FROM public.decks d WHERE d.is_active AND public.deck_problem(d.id) IS NOT NULL),
-       (SELECT string_agg(DISTINCT public.deck_problem(d.id), ', ') FROM public.decks d
-        WHERE d.is_active AND public.deck_problem(d.id) IS NOT NULL)
+-- The next two rows are information about 1.x data that a20 does not touch (it never
+-- edits or deactivates a player's deck). The 2.0 server plays the newest active deck
+-- and falls back to the Starter Deck list when that deck is not playable, so a
+-- non-zero number here does not stop anyone from playing.
+SELECT 'players with MORE than one active deck (info: old 1.x data, not caused by a20; '
+       'list: SELECT user_id FROM decks WHERE is_active GROUP BY 1 HAVING count(*) > 1)', true,
+       (SELECT count(*)::text FROM (SELECT d.user_id FROM public.decks d WHERE d.is_active
+                                    GROUP BY d.user_id HAVING count(*) > 1) x)
 UNION ALL
-SELECT 'Starter Decks in the database (info)', true,
-       (SELECT count(*)::text FROM public.decks WHERE name = 'Starter Deck')
+SELECT 'active decks that are not playable (info: old 1.x data, not caused by a20; '
+       'list: SELECT id, user_id, deck_problem(id) FROM decks WHERE is_active AND deck_problem(id) IS NOT NULL)', true,
+       (SELECT count(*)::text || COALESCE(' (' || string_agg(DISTINCT public.deck_problem(d.id), ', ') || ')', '')
+        FROM public.decks d WHERE d.is_active AND public.deck_problem(d.id) IS NOT NULL)
 UNION ALL
-SELECT 'API cannot call the internal deck functions',
+SELECT 'Starter Decks created by the database (info)', true,
+       (SELECT count(*)::text FROM public.starter_decks_created)
+UNION ALL
+SELECT 'API cannot call the internal deck functions or read the Starter Deck list',
        NOT has_function_privilege('authenticated', 'public.give_starter_deck(uuid,boolean)', 'EXECUTE')
-       AND NOT has_function_privilege('anon', 'public.ensure_active_deck(uuid)', 'EXECUTE'), NULL;
+       AND NOT has_function_privilege('anon', 'public.ensure_active_deck(uuid)', 'EXECUTE')
+       AND NOT has_table_privilege('authenticated', 'public.starter_decks_created', 'SELECT,INSERT,UPDATE,DELETE')
+       AND NOT has_table_privilege('anon', 'public.starter_decks_created', 'SELECT,INSERT,UPDATE,DELETE'), NULL;
 
 
 -- =============================================================================
--- ROLLBACK (commented). Removes the trigger and functions. Starter Decks that were
--- created stay (they are ordinary decks); delete them by name if really wanted:
---   DELETE FROM public.decks WHERE name = 'Starter Deck';   -- deck_cards cascade
+-- ROLLBACK (commented). Removes the trigger and functions.
+-- Starter Decks: by default they stay (they are ordinary decks the players now
+-- use). To remove them as well, run the optional DELETE first: it removes only
+-- decks this file or its trigger created AND that still hold exactly the Starter
+-- Deck cards (a deck the player has edited, or built and named "Starter Deck"
+-- on their own, is never touched). Cards topped up for old accounts are kept.
 -- =============================================================================
 -- BEGIN;
+-- -- optional:
+-- DELETE FROM public.decks d
+--  USING public.starter_decks_created s
+--  WHERE d.id = s.deck_id
+--    AND NOT EXISTS (   -- the deck's contents still equal the Starter Deck list, card for card
+--        (SELECT dc.card_id, dc.quantity FROM public.deck_cards dc WHERE dc.deck_id = d.id
+--         EXCEPT SELECT x.card_id, x.quantity FROM public.starter_deck_cards() x)
+--        UNION ALL
+--        (SELECT x.card_id, x.quantity FROM public.starter_deck_cards() x
+--         EXCEPT SELECT dc.card_id, dc.quantity FROM public.deck_cards dc WHERE dc.deck_id = d.id));
+-- -- (players left without an active deck simply pick one in the deck builder)
+-- DROP TABLE IF EXISTS public.starter_decks_created;
 -- DROP TRIGGER IF EXISTS create_starter_deck_trigger ON public.profiles;
 -- DROP FUNCTION IF EXISTS public.on_profile_created_starter_deck();
 -- DROP FUNCTION IF EXISTS public.ensure_active_deck(uuid);

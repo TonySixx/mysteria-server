@@ -202,4 +202,23 @@ CREATE FUNCTION test.gold(p_name text) RETURNS integer LANGUAGE sql STABLE AS $$
     SELECT gold_amount FROM public.player_currency WHERE player_id = test.u(p_name)
 $$;  -- (public.player_currency exists once the dump is loaded; SQL bodies are checked lazily below)
 
+-- "A day later": moves a player's recorded matches 25 hours into the past, so the
+-- rolling 24-hour anti-abuse windows (pair cap, AI cap) no longer see them.
+CREATE FUNCTION test.age_matches(p_name text) RETURNS void LANGUAGE sql AS $$
+    UPDATE public.match_results SET created_at = created_at - interval '25 hours'
+     WHERE test.u(p_name) IN (player1_id, player2_id)
+$$;
+
+-- One side of a match summary as "rewardBlockedReason/countsForStats/countsForRewards/rankDelta/gold"
+CREATE FUNCTION test.side(p_summary jsonb, p_side text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+    SELECT concat_ws('/', COALESCE(p_summary #>> ARRAY[p_side, 'rewardBlockedReason'], '-'),
+                     p_summary #>> ARRAY[p_side, 'countsForStats'], p_summary #>> ARRAY[p_side, 'countsForRewards'],
+                     p_summary #>> ARRAY[p_side, 'rankDelta'], p_summary #>> ARRAY[p_side, 'gold'])
+$$;
+
+-- A player's record as "rank/total/wins/losses/draws"
+CREATE FUNCTION test.record(p_name text) RETURNS text LANGUAGE sql STABLE AS $$
+    SELECT concat_ws('/', rank, total_games, wins, losses, draws) FROM public.profiles WHERE id = test.u(p_name)
+$$;
+
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA test TO PUBLIC;
