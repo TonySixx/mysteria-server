@@ -1,3 +1,5 @@
+-- HISTORICAL — 1.x, out of date, not used by 2.0; production differs (see remake-design/handover/cards-prod/REPORT.md).
+-- Current cards/heroes = db/mysteria_backup.sql + db/migrations/20250429_add_new_cards.sql, then migration b30.
 -- Přidání nových karet do databáze
 INSERT INTO cards (name, mana_cost, attack, health, effect, image, rarity, type) VALUES
     -- Blood Cultist (3 mana - legendární karta s obětováním životů)

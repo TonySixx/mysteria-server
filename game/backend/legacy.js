@@ -18,10 +18,10 @@ const { snapshotCatalog } = require('../ai/catalog');
 
 const RANK_CHANGE = 25;
 
-// Hrdina, když profil nejde načíst (jako dřív)
+// Hrdina, když profil nejde načíst (jako dřív); jméno jako hrdina 1 v produkci
 const FALLBACK_HERO = {
     id: 1,
-    name: 'Mage',
+    name: 'Fire Mage',
     ability_name: 'Fireblast',
     ability_description: 'Deal 2 damage to enemy hero',
     ability_cost: 2,
