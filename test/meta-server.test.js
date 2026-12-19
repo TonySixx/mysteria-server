@@ -377,20 +377,95 @@ test('limity: přihlášení jednoho účtu jsou omezená; globální pojistka n
         gate.failed(ticket);
         gate.closed(ticket);
     }
-    assert.equal(gate.admit('198.51.100.1'), 'server busy');
+    assert.equal(gate.valveOpen, true);
     assert.ok(lines.some(line => line.includes('[ALERT]')));
-    // pending connections without sign-in are limited per address and in total
+    // a busy gate lets a network in only through the reconnect reserve (3 per network)
+    assert.deepEqual([1, 2, 3].map(() => gate.decide('198.51.100.1')), Array(3).fill({ refusal: null, reconnectOnly: true }));
+    assert.equal(gate.admit('198.51.100.1'), 'server busy');
+    // pending connections without sign-in are limited per address; too many in total make the gate busy
     const pendingGate = new ConnectionGate({ now: () => clock, log: { error() {} }, maxPendingPerAddress: 2, maxPendingTotal: 3 });
     pendingGate.opened('1.1.1.1');
     pendingGate.opened('1.1.1.1');
     assert.equal(pendingGate.admit('1.1.1.1'), 'too many connections');
+    assert.deepEqual(pendingGate.decide('2.2.2.2'), { refusal: null, reconnectOnly: false });
     pendingGate.opened('2.2.2.2');
-    assert.equal(pendingGate.admit('3.3.3.3'), 'server busy');
+    assert.deepEqual(pendingGate.decide('3.3.3.3'), { refusal: null, reconnectOnly: true });
     // IPv6 clients are grouped by /64, IPv4-mapped addresses as IPv4
     const { addressKey } = require('../meta/connectionGate');
     assert.equal(addressKey('2001:db8:1:2::9'), addressKey('2001:db8:1:2:ffff:1:2:3'));
     assert.notEqual(addressKey('2001:db8:1:2::9'), addressKey('2001:db8:1:3::9'));
     assert.equal(addressKey('::ffff:192.0.2.1'), '192.0.2.1');
+});
+
+test('NEW-M1: jedna IPv6 /56 (256 sítí /64) nevyčerpá globální pojistku; nečinná spojení ji nekrmí (recheck attack-m2-pending)', () => {
+    const { ConnectionGate, addressKeys } = require('../meta/connectionGate');
+    assert.deepEqual(addressKeys('2001:db8:2:1ab::1').map(entry => entry.key), ['2001:db8:2:1ab::/64', '2001:db8:2:100::/56', '2001:db8:2::/48']);
+    assert.deepEqual(addressKeys('[2001:DB8:2:1AB:0:0:0:1]').map(entry => entry.key), ['2001:db8:2:1ab::/64', '2001:db8:2:100::/56', '2001:db8:2::/48']);
+    assert.deepEqual(addressKeys('::ffff:192.0.2.1').map(entry => entry.key), ['192.0.2.1']);
+    let clock = 0;
+    const lines = [];
+    const gate = new ConnectionGate({ now: () => clock, log: { error: line => lines.push(line) } });
+    // every 10 s (connectTimeout): 10 idle connections from each /64 of one /56, closed without a sign-in; 2 minutes
+    const genuine = [];
+    let held = 0;
+    let admitted = 0;
+    for (let cycle = 0; cycle < 12; cycle++) {
+        const tickets = [];
+        for (let net = 0; net < 256; net++) {
+            for (let i = 0; i < 10; i++) {
+                const address = `2001:db8:2:${(0x100 + net).toString(16)}::${i + 1}`;
+                if (!gate.admit(address)) tickets.push(gate.opened(address));
+            }
+        }
+        held = Math.max(held, tickets.length);
+        admitted += tickets.length;
+        genuine.push(gate.decide(`198.51.100.${cycle}`));
+        clock += 10000;
+        tickets.forEach(ticket => gate.closed(ticket));
+        genuine.push(gate.decide(`198.51.100.${100 + cycle}`), gate.decide(`2001:db8:9:${cycle}::1`));
+    }
+    assert.ok(held <= 30, `one /56 holds at most 30 connections without a sign-in (held ${held})`);
+    // its failure budget (60, then 1.5/s) bounds it: 30,720 attempts in 2 minutes, at most ~270 connections
+    assert.ok(admitted <= 60 + 1.5 * 120 + 30, `admitted ${admitted}`);
+    assert.equal(gate.valveOpen, false);
+    assert.ok(genuine.every(decision => decision.refusal === null && !decision.reconnectOnly), JSON.stringify(genuine));
+    assert.deepEqual(lines, []);
+    // another /48 is not affected
+    assert.equal(gate.admit('2001:db8:3:1ff::77'), null);
+});
+
+test('NEW-M1: při zavřené pojistce se hráč s běžící hrou vrátí; nový hráč dostane SERVER_BUSY; nečinná spojení pojistku neotevřou', async t => {
+    const env = await startServer({ env: { TRUST_PROXY: '1' }, connectionGate: { globalFailures: 4, globalFailureRefillPerSecond: 0 } });
+    t.after(() => env.close());
+    const gate = env.server.gate;
+    const via = address => ({ extraHeaders: { 'X-Forwarded-For': address } });
+    // 20 idle engine connections from 20 /64s of one /56, closed without a sign-in
+    const raws = [];
+    for (let i = 0; i < 20; i++) {
+        const raw = env.connect(undefined, { autoConnect: false, ...via(`2001:db8:5:${(0x500 + i).toString(16)}::1`) });
+        await new Promise((resolve, reject) => raw.io.open(error => (error ? reject(error) : resolve())));
+        raws.push(raw);
+    }
+    assert.equal(gate.pendingTotal, 20);
+    raws.forEach(raw => raw.io.engine.close());
+    const start = Date.now();
+    while (gate.pendingTotal > 0 && Date.now() - start < 3000) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(gate.pendingTotal, 0);
+    assert.equal(gate.valveOpen, false, 'idle closes do not feed the valve');
+    await connected(env.connect({ token: await mintToken({ sub: USERS.carol }) }, via('198.51.100.20')));
+
+    // refused tokens from many addresses open the valve
+    for (let i = 0; i < 5; i++) {
+        const refused = await once(env.connect({ token: 'garbage' }, via(`10.3.0.${i}`)), 'connect_error');
+        assert.equal(refused.data.code, 'AUTH_TOKEN_INVALID');
+    }
+    assert.equal(gate.valveOpen, true);
+    // a player with a running game comes back; a new one is told the server is busy
+    env.server.gameManager.userGames.set(USERS.alice, 'game-1');
+    await connected(env.connect({ token: await mintToken({ sub: USERS.alice }) }, via('198.51.100.30')));
+    const busy = await once(env.connect({ token: await mintToken({ sub: USERS.bob }) }, via('198.51.100.31')), 'connect_error');
+    assert.equal(busy.data.code, 'SERVER_BUSY');
+    assert.equal(env.server.sessions.get(USERS.bob), null);
 });
 
 test('CORS a origin: socket z cizího originu se odmítne; REST hlavičky jen pro povolený origin', async t => {

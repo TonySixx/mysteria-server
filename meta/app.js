@@ -6,6 +6,7 @@
 // calls createGameServer(...).start(); tests build the same server with fakes.
 
 const http = require('node:http');
+const path = require('node:path');
 const { Server } = require('socket.io');
 
 const { createDb } = require('./db');
@@ -25,9 +26,11 @@ const { createHttpApp } = require('./http');
 const { readLastEventSeq } = require('../game/requests');
 
 const MAX_PACKET_BYTES = 16 * 1024;
+const SEEN_V2_FILE = 'db-seen-v2.json';
 
-// Refusals that cost the server nothing (no token check): not counted per address.
-const CHEAP_REFUSALS = new Set(['PROTOCOL_UNSUPPORTED', 'CLIENT_OUTDATED']);
+// Refusals that are not a failed sign-in: no token was checked, or the sign-in
+// service itself is not reachable (not the client's fault). Not counted anywhere.
+const CHEAP_REFUSALS = new Set(['PROTOCOL_UNSUPPORTED', 'CLIENT_OUTDATED', 'AUTH_UNAVAILABLE']);
 
 // Client address for the connection limits. Behind the hosting's proxy
 // (TRUST_PROXY = number of proxies in front of the server that append the address
@@ -51,7 +54,11 @@ function createGameServer(options) {
     const GameManagerClass = options.GameManagerClass || require('../GameManager');
 
     const db = createDb(supabase);
-    const caps = new Capabilities(db, { log, ...(options.capabilityOptions || {}) });
+    // db-seen-v2.json beside the result queue: once 2.0, never LEGACY again (re-check NEW-L1)
+    const caps = new Capabilities(db, {
+        log, seenFile: path.join(config.matchQueueDir, SEEN_V2_FILE), databaseUrl: config.supabaseUrl,
+        ...(options.capabilityOptions || {})
+    });
     const legal = new LegalGate({ db, termsVersion: config.termsVersion, log });
     const legacy = createLegacyBackend({ db, log });
     const sessions = new SessionRegistry();
@@ -87,14 +94,16 @@ function createGameServer(options) {
             const origin = req.headers.origin;
             if (origin && !allowedOrigins.has(origin)) return callback('origin not allowed', false);
             req.metaAddress = clientAddress(req, config.trustProxy);
-            const refusal = gate.admit(req.metaAddress);
+            const { refusal, reconnectOnly } = gate.decide(req.metaAddress);
             if (refusal) return callback(refusal, false);
+            req.metaReconnectOnly = reconnectOnly;
             return callback(null, true);
         }
     });
     const ticketOf = conn => {
         if (!conn.metaTicket) {
-            const ticket = gate.opened(conn.request?.metaAddress ?? clientAddress(conn.request || {}, config.trustProxy));
+            const ticket = gate.opened(conn.request?.metaAddress ?? clientAddress(conn.request || {}, config.trustProxy),
+                { reconnectOnly: Boolean(conn.request?.metaReconnectOnly) });
             conn.metaTicket = ticket;
             conn.once('close', () => gate.closed(ticket));
         }
@@ -108,6 +117,9 @@ function createGameServer(options) {
         protocolVersionOf: socket => socket.protocolVersion ?? 1
     });
     const handshake = createHandshake({ verifyToken, minClientVersion: config.minClientVersion, now });
+    // Read only: is this account in a running game (so it may come back while the gate is busy)?
+    const hasRunningGame = options.hasRunningGame
+        || (userId => gameManager.userGames instanceof Map && gameManager.userGames.has(userId));
     io.use((socket, next) => {
         const ticket = ticketOf(socket.conn);
         if (!gate.mayTry(ticket)) {
@@ -123,6 +135,11 @@ function createGameServer(options) {
             if (!gate.maySignIn(socket.userId)) {
                 gate.failed(ticket);
                 return next(handshakeError('RATE_LIMITED', 'Too many sign-ins for this account. Try again in a minute.'));
+            }
+            // Admitted while the gate was busy: only a player returning to a running game.
+            if (ticket.reconnectOnly && !hasRunningGame(socket.userId)) {
+                gate.refusedWithoutFailure(ticket);
+                return next(handshakeError('SERVER_BUSY', 'The server is busy. Try again in a minute.'));
             }
             gate.signedIn(ticket);
             return next();

@@ -37,9 +37,17 @@ function rewardEarnedPayload(summary, key) {
     return payload;
 }
 
+// Did this reward bring anything (gold, a completed or progressed challenge)?
+// Legacy (1.x) clients get rewardEarned only then (PROTOCOL §7), as at the end of a game.
+function earnedSomething(payload) {
+    const gold = Number.isFinite(payload.gold) ? payload.gold : 0;
+    return gold > 0 || payload.completedChallenges?.length > 0 || payload.challengeProgress?.length > 0;
+}
+
 // A queued result recorded later: tells the players who are still online, at most
 // once per game in this process. The payload carries gameId, so a client can also
 // ignore a repeat after a server restart (the database then answers duplicate: true).
+// A legacy socket (protocolVersion not 2) gets it only when something was earned.
 // sessions: { get(userId) -> socket | null }
 function createLateRewardDelivery({ sessions, memory = 2000 }) {
     const delivered = new Set();
@@ -51,7 +59,7 @@ function createLateRewardDelivery({ sessions, memory = 2000 }) {
         for (const [key, userId] of [['player1', result.player1], ['player2', result.player2]]) {
             const payload = userId ? rewardEarnedPayload(summary, key) : null;
             const socket = userId ? sessions.get(userId) : null;
-            if (payload && socket && socket.connected) {
+            if (payload && socket && socket.connected && (socket.protocolVersion === 2 || earnedSomething(payload))) {
                 socket.emit('rewardEarned', { ...payload, gameId: result.gameId, delayed: true });
                 sent += 1;
             }

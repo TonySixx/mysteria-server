@@ -46,6 +46,10 @@ Token vydaný v budoucnu nebo platný déle než týden se odmítne i se správn
 
 `render.yaml` nastavuje `NODE_ENV=production` a `TRUST_PROXY=1`; ostatní hodnoty se zadávají v dashboardu.
 
+**Server běží jako jediný proces (jedna instance).** Více procesů nebo instancí za balancerem není
+podporováno: hry, fronty hledání, relace účtů, limity připojení i fronta výsledků (`MATCH_QUEUE_DIR`) žijí
+v paměti a na disku jednoho procesu. Na Renderu tedy jedna instance bez automatického škálování.
+
 **`TRUST_PROXY` ověřte při každém nasazení na novou platformu.** Server bere adresu klienta (pro limity
 připojení) z hlavičky `X-Forwarded-For`, a to položku `TRUST_PROXY`-tou zprava; položky vlevo od ní napsal
 klient a neplatí. Správná hodnota je počet proxy, které adresu do hlavičky *připisují*:
@@ -62,10 +66,14 @@ poslat dvě podvržené položky. Příliš nízká hodnota (`0` za proxy) naopa
 adresu.
 
 Limity připojení: z jedné adresy se počítají jen **neúspěšná** přihlášení (odmítnutý token, spojení bez
-přihlášení) a nejvýš 10 současných nepřihlášených spojení; úspěšná přihlášení se počítají na účet
-(10, pak 1 za 5 s). Globální pojistka (1000 nepřihlášených spojení, příliv neúspěšných přihlášení ze
-spousty adres) odmítne nová spojení všem a zapíše `[ALERT]`; z jedné adresy ji vyčerpat nejde.
-IPv6 adresy se počítají po sítích /64.
+přihlášení: 20, pak 1 za 2 s) a nejvýš 10 současných nepřihlášených spojení; úspěšná přihlášení se počítají
+na účet (10, pak 1 za 5 s). IPv6 adresa se počítá po síti /64 a navíc souhrnně za svou /56 (domácí
+přidělení: 60 neúspěšných, pak 1,5 / s; 30 nepřihlášených spojení) a /48 (150, pak 4 / s; 80 spojení),
+takže zákazník s mnoha /64 nemá mnohonásobný limit. Globální pojistka počítá jen odmítnuté tokeny (nečinná
+spojení ji nekrmí) a z jedné sítě se vyčerpat nedá. Když se otevře (příliv odmítnutých tokenů ze spousty
+adres) nebo je otevřeno 1000 nepřihlášených spojení, server zapíše `[ALERT]` a nová spojení pustí jen
+malou rezervou (50, pak 10 / s; z jedné adresy / sítě /48 nejvýš 3, pak 1 za 5 s) — a takové spojení
+přijme jen od hráče s běžící hrou (návrat do hry); ostatní dostanou `SERVER_BUSY`.
 
 ## Připojení klienta (Socket.IO)
 
@@ -74,7 +82,7 @@ IPv6 adresy se počítají po sítích /64.
   Identita hráče je jen `sub` z tokenu; `userId` a `username` od klienta se ignorují, jméno se bere z databáze.
 - Odmítnutí přijde jako `connect_error` s `err.data = { code, message }`: `AUTH_TOKEN_MISSING`,
   `AUTH_TOKEN_INVALID`, `AUTH_TOKEN_EXPIRED`, `AUTH_ACCOUNT_REQUIRED`, `AUTH_UNAVAILABLE`,
-  `CLIENT_OUTDATED` (+ `minVersion`), `PROTOCOL_UNSUPPORTED`.
+  `CLIENT_OUTDATED` (+ `minVersion`), `PROTOCOL_UNSUPPORTED`, `RATE_LIMITED`, `SERVER_BUSY`.
 - `auth:refresh` `{ token }` s potvrzením → `{ ok: true, expiresAt }` nebo `{ ok: false, code }`
   (bez potvrzení přijde událost `auth:refreshed`). Token jiného účtu spojení ukončí.
   Klient 2.0, který token neobnoví, dostane po vypršení `auth:expired` a odpojí se (nikdy uprostřed hry).
@@ -101,7 +109,9 @@ procesu nejvýš jednou na hru). Balíčky se ve frontě ukládají jako jména/
 Chybu samotné funkce (P0001, 22003, …) server neopakuje: výsledek zaloguje s `[ALERT]` a uloží do
 `failed-results.jsonl`; tam skončí s `[ALERT]` i výsledek, který se nepodaří zapsat 7 dní, a výsledky nad
 `MATCH_QUEUE_MAX`. Poškozený řádek fronty se při startu nahlásí `[ALERT]`, soubor se zkopíruje vedle
-a čitelné výsledky zůstanou.
+a čitelné výsledky zůstanou (nečitelný starý `pending-results.json` se odloží jako `….damaged-…`).
+Žurnál se přepisuje (zhušťuje) na pozadí, nejvýš jednou na každých ~1000 nových řádků, takže ani
+vyprázdnění dlouhé fronty po výpadku nezdrží zápis nových výsledků.
 
 Na Renderu bez trvalého disku se fronta při novém nasazení ztratí; před vypnutím se server pokusí frontu
 vyprázdnit (SIGTERM).
@@ -123,6 +133,10 @@ LEGACY zapisuje bez idempotence, proto se zapíná opatrně, aby se žádná hra
   vypnuté až do restartu. Totéž platí pro právní bránu — nikdy se neotevře sama od sebe.
 - Výsledek, který už jednou odešel do `record_match_result`, nikdy nepůjde přes LEGACY (ani po restartu);
   když ho databáze nepřijme do 7 dní, skončí s `[ALERT]` ve `failed-results.jsonl`.
+- Databáze, která má cokoli z 2.0 (např. právní tabulky), není 1.x: „nenalezeno“ u jiné funkce znamená
+  „nevím“ (fronta, `[ALERT]`), nikdy LEGACY. Jakmile server databázi jednou uvidí jako 2.0, zapíše to do
+  `MATCH_QUEUE_DIR/db-seen-v2.json` (s adresou databáze) a ani po restartu už LEGACY nezapne. Úmyslný
+  návrat na databázi 1.x = smazat ten soubor.
 
 ## Testy
 
