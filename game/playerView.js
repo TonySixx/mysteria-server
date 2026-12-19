@@ -5,7 +5,9 @@
 // sem nepřidávají; ty přidává GameManager, který ví, co už hráč dostal.
 
 const { getPlayError, getHeroAbilityError } = require('./gameLogic');
-const { logForViewer } = require('./logHtml');
+const { cardTargeting, abilityTargeting, targetingHint } = require('./targeting');
+const { getAttackerError, neverAttacks } = require('./combatLogic');
+const { logForViewer, logSegments } = require('./logHtml');
 
 // Hráč z pohledu viewer: 'self' / 'opponent'
 const sideOf = (index, viewer) => (index === null || index === undefined ? null : index === viewer ? 'self' : 'opponent');
@@ -13,26 +15,43 @@ const sideOf = (index, viewer) => (index === null || index === undefined ? null 
 // Rub karet, když hráč žádný nemá nebo ho nelze načíst (a vždy u AI)
 const DEFAULT_CARD_BACK = 'sanctum-seal';
 
-// Jednotky, které nikdy neútočí
-const NEVER_ATTACKS = new Set(['Ancient Guardian']);
 
 // Jednotka na stole s nápovědou k útoku, kterou spočítá server (klient nehádá):
 // cannotAttack  nikdy neútočí;
 // sleeping      je tah majitele a v tomto tahu útočit nemůže, i když ještě neútočila
 //               (Sleeping Giant, převzetí Mind Control…);
 // attackReady   je tah majitele a engine by útok této jednotky teď přijal.
-function unitView(game, unit, owner) {
+// Interní pole enginu, která klient nepotřebuje
+function withoutEngineFields(card) {
+    const { printedAttack, printedHealth, ...rest } = card;
+    void printedAttack;
+    void printedHealth;
+    return rest;
+}
+
+// cannotAttack a attackReady počítá stejná funkce jako engine (combatLogic.getAttackerError)
+function unitView(game, unit, owner, index) {
     const ownersTurn = !game.gameOver && game.currentPlayer === owner;
-    const cannotAttack = NEVER_ATTACKS.has(unit.name);
+    const cannotAttack = neverAttacks(unit);
     return {
-        ...unit,
+        ...withoutEngineFields(unit),
         cannotAttack,
         sleeping: ownersTurn && !cannotAttack && Boolean(unit.hasAttacked) && unit.attackedOnTurn !== game.turnNumber,
-        attackReady: ownersTurn && !cannotAttack && !unit.frozen && !unit.hasAttacked
+        attackReady: ownersTurn && !getAttackerError(game, owner, index)
     };
 }
 
-function createPlayerView(game, playerIndex) {
+// Zpráva combat logu pro příjemce: klient 1.x HTML (jen <span class="…">),
+// klient 2.0 prostý text a úseky { text, style }, žádné HTML
+function logEntryView(entry, playerIndex, legacy) {
+    const message = logForViewer(entry.message, playerIndex);
+    if (legacy) return { ...entry, message };
+    const { text, segments } = logSegments(message);
+    return { ...entry, message: text, segments };
+}
+
+// legacy: příjemce je klient 1.x (combat log jako HTML)
+function createPlayerView(game, playerIndex, { legacy = false } = {}) {
     const player = game.players[playerIndex];
     const opponent = game.players[1 - playerIndex];
     const ownTurn = !game.gameOver && game.currentPlayer === playerIndex;
@@ -57,9 +76,18 @@ function createPlayerView(game, playerIndex) {
         eventSeq: game.eventLog ? game.eventLog.head : 0,
         events: [],
         player: {
-            hero: { ...player.hero, abilityUsable: ownTurn && !getHeroAbilityError(game, playerIndex) },
-            hand: player.hand.map((card, index) => ({ ...card, playable: ownTurn && !getPlayError(game, playerIndex, index) })),
-            field: player.field.map(unit => unitView(game, unit, playerIndex)),
+            // Nápovědy jen pro vlastní stranu: co jde teď zahrát a na jaké cíle (game/targeting.js)
+            hero: {
+                ...player.hero,
+                abilityUsable: ownTurn && !getHeroAbilityError(game, playerIndex),
+                abilityTargeting: targetingHint(game, playerIndex, abilityTargeting(game, playerIndex))
+            },
+            hand: player.hand.map((card, index) => ({
+                ...withoutEngineFields(card),
+                playable: ownTurn && !getPlayError(game, playerIndex, index),
+                targeting: targetingHint(game, playerIndex, cardTargeting(card))
+            })),
+            field: player.field.map((unit, index) => unitView(game, unit, playerIndex, index)),
             deck: player.deck.length,
             fatigueDamage: player.fatigueDamage || 0,
             cardBack: player.cardBack || DEFAULT_CARD_BACK,
@@ -81,7 +109,7 @@ function createPlayerView(game, playerIndex) {
                 name: 'Hidden Card',
                 manaCost: 0
             })),
-            field: opponent.field.map(unit => unitView(game, unit, 1 - playerIndex)),
+            field: opponent.field.map((unit, index) => unitView(game, unit, 1 - playerIndex, index)),
             deckSize: opponent.deck.length,
             fatigueDamage: opponent.fatigueDamage || 0,
             cardBack: opponent.cardBack || DEFAULT_CARD_BACK,
@@ -104,7 +132,7 @@ function createPlayerView(game, playerIndex) {
         },
         // Notifikaci a odpověď na žádost doplňuje GameManager (každá jde jen jednou a jen adresátovi)
         notification: null,
-        combatLogMessages: (game.combatLogMessages || []).map(entry => ({ ...entry, message: logForViewer(entry.message, playerIndex) })),
+        combatLogMessages: (game.combatLogMessages || []).map(entry => logEntryView(entry, playerIndex, legacy)),
         animation: game.animation
     };
 }

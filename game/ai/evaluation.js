@@ -91,17 +91,22 @@ function getHandValue(size, perCard, weights) {
     return full * perCard + Math.max(0, Math.min(size, 9) - full) * weights.extraCard;
 }
 
+// Unity Strike dává tolik poškození, kolik má hráč jednotek
+const directDamage = (card, player) => (card.name === 'Unity Strike'
+    ? player.field.filter(Boolean).length
+    : DIRECT_DAMAGE[card.name] || 0);
+
 // Kolik poškození přímo do hrdiny AI zvládne zahrát v příštím kole
 function getReach(player) {
     let mana = Math.min(10, player.maxMana + 1) - (player.overloadedMana || 0);
     let damage = 0;
     const burn = player.hand
-        .filter(card => DIRECT_DAMAGE[card.name])
-        .sort((a, b) => DIRECT_DAMAGE[b.name] / b.manaCost - DIRECT_DAMAGE[a.name] / a.manaCost);
+        .filter(card => directDamage(card, player) > 0)
+        .sort((a, b) => directDamage(b, player) / Math.max(1, b.manaCost) - directDamage(a, player) / Math.max(1, a.manaCost));
     for (const card of burn) {
         if (card.manaCost <= mana) {
             mana -= card.manaCost;
-            damage += DIRECT_DAMAGE[card.name];
+            damage += directDamage(card, player);
         }
     }
     if (player.hero.id === 1 && mana >= player.hero.abilityCost) damage += 2;

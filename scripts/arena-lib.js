@@ -43,9 +43,9 @@ function createGame(sides) {
 
 function applyMove(game, move) {
     const index = game.currentPlayer;
-    if (move.type === 'playCard') return playCardCommon(game, index, move.cardIndex, null, move.destinationIndex);
+    if (move.type === 'playCard') return playCardCommon(game, index, move.cardIndex, move.target || null, move.destinationIndex);
     if (move.type === 'attack') return attack(move.attackerIndex, move.targetIndex, move.isHeroTarget)(game);
-    if (move.type === 'heroAbility') return useHeroAbility(game, index);
+    if (move.type === 'heroAbility') return useHeroAbility(game, index, move.target || null);
     throw new Error(`Neznámý tah ${move.type}`);
 }
 

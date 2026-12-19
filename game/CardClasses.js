@@ -26,6 +26,9 @@ class UnitCard extends Card {
         this.frozen = false;
         this.hasTaunt = effect?.toLowerCase().includes('taunt');
         this.hasDivineShield = effect?.toLowerCase().includes('divine shield');
+        // Natištěné hodnoty karty: Soothing Return vrací jednotku do ruky ve výchozím stavu
+        this.printedAttack = attack;
+        this.printedHealth = health;
     }
 }
 

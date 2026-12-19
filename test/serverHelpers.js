@@ -37,6 +37,7 @@ function createSocket(userId, { protocolVersion = 2 } = {}) {
         client: (event, data) => listeners.emit(event, data),
         of: event => received.filter(item => item.event === event).map(item => item.data),
         names: () => received.map(item => item.event),
+        received: () => received.slice(),
         events: () => received.filter(item => item.event === 'gameState').flatMap(item => item.data.events),
         last: () => received.filter(item => item.event === 'gameState').at(-1)?.data,
         // Spojení skončilo (jako Socket.IO: nejdřív connected = false, pak událost)
@@ -113,10 +114,16 @@ function createManager(t, backendOptions = {}) {
     manager.supabase = new Proxy({}, { get() { throw new Error('supabase se nemá použít'); } });
     manager.aiPace = 0;
     manager.replyInterval = 0;
-    // Jako meta/app.js: nové spojení ohlásí handlePlayerConnect, konec spojení handleSocketDisconnect
+    manager.presenceInterval = 0;
+    // Jako meta/app.js: nové spojení ohlásí handlePlayerConnect, konec spojení handleSocketDisconnect;
+    // spojení je v io.sockets.sockets jako u Socket.IO
     const handlePlayerConnect = manager.handlePlayerConnect.bind(manager);
     manager.handlePlayerConnect = (socket, ...rest) => {
-        socket.on('disconnect', () => manager.handleSocketDisconnect(socket));
+        io.sockets.sockets.set(socket.id, socket);
+        socket.on('disconnect', () => {
+            io.sockets.sockets.delete(socket.id);
+            manager.handleSocketDisconnect(socket);
+        });
         return handlePlayerConnect(socket, ...rest);
     };
     return { manager, backend, errors, io };

@@ -25,3 +25,6 @@ Thumbs.db
 
 # Client složka (bude v samostatném repozitáři)
 /client/
+
+# Výstup scripts/golden-logs.js
+/golden-logs/
