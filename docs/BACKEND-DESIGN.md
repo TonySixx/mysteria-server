@@ -757,9 +757,9 @@ and unmarked functions closed, `[client:…]` function kept). The game server �
 of the meta engineer is `test/meta/integration/run.sh` (`IT_EXCLUDED_RULES=enforce` checks the
 excluded-game rules through PostgREST).
 
-Result on 2026-12-19: **340 checks, 0 failed** (25 legacy + 1.x before, 22 1.x after a-files, 193 2.0
-backend, 9 concurrency before b20, 65 after release, 17 review attacks + concurrency as real players, 9
-b20 re-run guards). Highlights: 10 parallel `buy_pack` with gold for 3 → exactly 3 succeed, balance 0,
+Result on 2026-12-19 (after the DB re-check fixes): **375 checks, 0 failed** (25 legacy + 1.x before,
+22 1.x after a-files, 218 2.0 backend, 9 concurrency before b20, 71 after release, 17 review attacks +
+concurrency as real players, 13 b20 re-run guards and ROLLBACK blocks). Highlights: 10 parallel `buy_pack` with gold for 3 → exactly 3 succeed, balance 0,
 ledger = balance; 5 parallel claims → paid once; 5 parallel identical results → one recording; 6
 parallel results of one pair → consistent stats, cap respected; back purchase racing pack purchases for
 the same gold and a claim racing a match result → never more spent than owned, paid once; 25 parallel
