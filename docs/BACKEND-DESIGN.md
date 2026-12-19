@@ -1,0 +1,560 @@
+# Mysteria 2.0 — backend design (meta systems, security, results)
+
+Status: designed and proven locally on PostgreSQL 15.8 (2026-12-19). Nothing here has been applied to
+production. The owner applies the SQL files in the Supabase SQL editor.
+
+Sources: owner decisions relayed in the 2.0 brief; `remake-design/SECURITY-AUDIT.md` (§4 target model);
+`remake-design/sql/01_hotfix_security_phase0.sql` (phase 0); the production report
+`remake-design/sql/live-schema-2026-12-19.txt` and `live-schema-notes.md` (live = dump +
+`db/migrations/20250429_add_new_cards.sql`, PostgreSQL 15.8); `remake-design/PARITY.md` §4–§7;
+`remake-design/legal/*`; `docs/PROTOCOL.md`; `GameManager.js` / `server.js` on branch `remake-2.0`.
+
+Where SECURITY-AUDIT §4.7 (card back unlock types) differs from the owner's later decision, the owner's
+decision wins (section 5).
+
+---
+
+## 1. Decisions at a glance
+
+| Topic | Decision |
+|---|---|
+| Where valuable writes happen | Postgres functions (`SECURITY DEFINER`, `search_path = ''`, player = `auth.uid()`), called by the 2.0 client through supabase-js `rpc()`. The game server calls two service-role functions. **No new REST endpoints**; the old ones are removed (section 11). |
+| Reads | Direct `select` with RLS (catalogue, own data, public profiles, own history). |
+| Economy numbers | In data, not code: `game_rules` (match rewards, rank, anti-abuse) and `card_backs` (prices, unlock thresholds, drop rates). An `UPDATE` in the SQL editor changes them for the next match/purchase. |
+| Gold | Changed only by `_gold_change` (one atomic conditional `UPDATE`, never below 0, `CHECK (gold_amount >= 0)`), every change booked in `gold_transactions` (ledger, reconciled at release so ledger sum = balance). |
+| Match results | One service-role call `record_match_result` per match; idempotent by game id; locks both players in id order; stats, rank, gold, challenges, unlock progress and history in one transaction. |
+| Draw | Real draw: `winner_id NULL`, `draws + 1`, rank unchanged, both get the draw reward (PvP 20, AI 5/10/15). |
+| Disconnect | After the 30 s reconnect window: loss for the leaver, normal win for the other player. Both gone: nothing recorded. |
+| Anti-abuse | Surrender/disconnect with `turnNumber < 4`: no gold, no challenge or unlock progress for anyone; result, stats and rank still recorded. Same two players: only the first 5 rewarded games in a rolling 24 h pay out. Self-match refused (server and DB). |
+| Starter deck | Every new profile gets an active 30-card "Starter Deck" (trigger); backfill for existing players; also the server's fallback list. |
+| Card backs | 9 designs, catalogue in `card_backs`, ownership `player_card_backs`, equipped `profiles.card_back_id`, counters `player_progress` (server-computed). |
+| Legal acceptance | Authoritative record in `legal_acceptances` (server time, append-only); copy in user metadata as the owner asked. The game server refuses matches without acceptance of the current Terms. |
+| Usernames | 3–20 chars `[A-Za-z0-9_-]`, starts with letter/digit, reserved names refused, unique ignoring case; enforced by the DB from the 2.0 release; existing violators renamed and logged. Display names always come from the DB. |
+| Lock-down | Ships with 2.0 (`b20`): clients lose every direct write; old functions switched off; default privileges closed. |
+| `delete_player_account` | Stays disabled (phase 0). Deletion on request by e-mail; all new tables cascade (tested). |
+
+---
+
+## 2. Migration files and when to apply them
+
+All in `db/migrations/`. Each file is one transaction (`BEGIN … COMMIT`), idempotent (applied twice in
+the tests), commented in plain language, has a commented ROLLBACK section and ends with a read-only
+verification grid (`check | ok | detail`; every `ok` must be `t`). Paste a file whole into the SQL editor.
+
+| Order | File | When | Old (1.x) client after it |
+|---|---|---|---|
+| 0 | `remake-design/sql/01_hotfix_security_phase0.sql` | first (phase 0) | works (a10 refuses to run without it) |
+| 1 | `20261219_a10_before-2.0_foundation.sql` | any time before 2.0 | works |
+| 2 | `20261219_a20_before-2.0_starter-deck.sql` | any time before 2.0 | works; new and deck-less players see an active "Starter Deck" |
+| 3 | `20261219_a30_before-2.0_card-backs.sql` | any time before 2.0 | works |
+| 4 | `20261219_a40_before-2.0_accounts-and-legal.sql` | any time before 2.0 | works (1.x sign-ups still use `create_profile`) |
+| 5 | `20261219_a50_before-2.0_player-rpcs.sql` | any time before 2.0 | works |
+| 6 | `20261219_a60_before-2.0_match-results.sql` | before the 2.0 server is deployed | works (1.x server still writes history/stats directly) |
+| 7 | `20261219_b10_at-2.0-release_usernames.sql` | release window, after the 2.0 deploy | works for reads; a 1.x sign-up with a rule-breaking name fails |
+| 8 | `20261219_b20_at-2.0-release_lockdown.sql` | right after b10 | **all writes break** (intended): sign-up, store, deck builder, challenges, hero choice |
+
+Recommended release sequence: phase 0 → (run `00b_verify_live_structure.sql`, read-only) → a10…a60 →
+deploy 2.0 server + 2.0 client together → b10 → b20 immediately. The 2.0 client only uses functions from
+a10–a60 and direct reads, so it works both before and after b20; the 2.0 server uses only service-role
+functions, which b20 does not touch.
+
+What each file contains:
+
+| File | Objects |
+|---|---|
+| a10 | phase-0 precondition; `search_path` pinned on the 1.x trigger/helper functions (bodies unchanged; needed when they fire inside `search_path=''` functions); `profiles.draws`; `CHECK gold_amount >= 0`; `gold_transactions` + opening-balance rows + sign-up ledger trigger on `player_currency`; `_gold_change`; `_require_uid`; `username_problem` / `_sanitize_username` / `_pick_username`; `username_changes` |
+| a20 | card-id drift guard (15 ids must have the expected names, no legendary); `starter_deck_cards()`; `deck_problem(deck)`; `give_starter_deck`; `ensure_active_deck`; trigger `create_starter_deck_trigger`; backfill |
+| a30 | `card_backs` (+ seed of 9), `player_card_backs`, `profiles.card_back_id`, `player_progress` (+ rows for existing players); `_card_back_json`, `_grant_card_back`, `_evaluate_card_back_unlocks`, `_roll_pack_card_back`; RPCs `get_my_card_backs`, `buy_card_back`, `equip_card_back` |
+| a40 | `legal_documents` (terms 1.0, privacy 1.0 current), `legal_acceptances`; `handle_new_user` + trigger `on_auth_user_created` on `auth.users` (created only if missing; skipped with a WARNING if not permitted); `_create_profile`, `_record_acceptance`, `_legal_status`, `_account_json`; RPCs `ensure_my_profile`, `accept_terms`, `check_username`, `set_username` |
+| a50 | RPCs `buy_pack`, `get_my_challenges`, `accept_challenge`, `claim_challenge`, `save_deck`, `delete_deck`, `set_active_deck`, `set_hero`; `_reset_expired_challenges` |
+| a60 | `game_rules`, `match_results`; `game_history.winner_id` nullable + `game_id`, `end_reason`, `turns`; `_rule`, `_apply_challenge_progress`; service functions `record_match_result`, `get_match_loadout`, `admin_adjust_gold`, `grant_card_back` |
+| b10 | renames rule-breaking and case-duplicate usernames (oldest keeps the name; logged as `policy_cleanup`), `CHECK (username_problem(username) IS NULL)`, unique index on `lower(username)`, drops duplicate `unique_username` / `idx_profiles_username` |
+| b20 | drops every policy on the 11 1.x tables and creates read-only ones; table/sequence grants to SELECT only; revokes EXECUTE on 1.x functions; drops the broken overload `purchase_card_pack(uuid, integer)`; closes postgres' default privileges; ledger reconcile |
+
+Every new table is created with RLS on and `REVOKE ALL … FROM PUBLIC, anon, authenticated` (production's
+default privileges would otherwise give anon full rights); every new function revokes `EXECUTE` from
+`PUBLIC, anon, authenticated, service_role` and grants exactly one role.
+
+---
+
+## 3. Data model changes
+
+### 3.1 New tables
+
+| Table | Key | Columns (beyond key) | Written by | Client read |
+|---|---|---|---|---|
+| `gold_transactions` | `id` identity | `player_id` → profiles CASCADE, `delta` (≠0), `balance_after` (≥0), `reason` (`opening_balance`, `signup`, `pack_purchase`, `card_back_purchase`, `challenge_reward`, `match_reward`, `admin`, `reconcile`), `ref` (pack/back/challenge/game id, note), `created_at`; unique `(player_id, ref)` where `reason='match_reward'` | `_gold_change`, sign-up trigger, a10/b20 | own rows |
+| `username_changes` | `id` identity | `player_id` CASCADE, `old_username`, `new_username`, `reason` (`signup_adjusted`, `user_rename`, `policy_cleanup`, `admin`), `changed_at` | functions, b10 | none |
+| `card_backs` | `id smallint` | `slug` unique, `name`, `rarity`, `unlock_type` (`default`, `gold`, `challenge`, `pack_drop`, `milestone`), `price_gold` (only for `gold`), `unlock_rule jsonb`, `description`, `sort_order`, `is_active` | migrations / SQL editor | everyone |
+| `player_card_backs` | `(player_id, card_back_id)` | `unlocked_at`, `source` (`purchase`, `challenge`, `pack_drop`, `milestone`, `grant`) | functions | own rows |
+| `player_progress` | `player_id` CASCADE | `daily_challenge_claims`, `weekly_challenge_claims`, `total_challenge_claims`, `pack_gold_since_back_drop`, `hard_ai_wins`, `updated_at` | functions | own row |
+| `legal_documents` | `(document, version)` | `published_at`, `is_current` (one current per document) | SQL editor | everyone |
+| `legal_acceptances` | `id` identity | `user_id` → profiles CASCADE, `terms_version`, `privacy_version`, `age_confirmed` (must be true), `source` (`registration`, `login_prompt`), `accepted_at` (server time) | functions only (append-only) | own rows |
+| `game_rules` | `key` | `value jsonb`, `description` | SQL editor | everyone |
+| `match_results` | `game_id text` | `mode` (`pvp`,`ai`), `player1_id`, `player2_id` (NULL for AI) → profiles CASCADE, `ai_difficulty`, `outcome` (`player1`,`player2`,`draw`), `end_reason` (`heroDefeated`,`surrender`,`disconnect`), `turns`, `duration_seconds`, `player1_rewarded`, `player2_rewarded`, `reward_block_reason`, `summary jsonb`, `created_at`; checks: PvP needs two different players, AI needs a difficulty, a draw only by `heroDefeated` | `record_match_result` | none |
+
+### 3.2 Changed tables
+
+| Table | Change | Default / effect |
+|---|---|---|
+| `profiles` | `+ draws int NOT NULL DEFAULT 0 CHECK ≥0`; `+ card_back_id smallint NOT NULL DEFAULT 1 → card_backs`; b10: `CHECK (username_problem(username) IS NULL)`, unique index `lower(username)`, drop `unique_username`, `idx_profiles_username` | `total_games = wins + losses + draws` from 2.0 on |
+| `player_currency` | `CHECK (gold_amount >= 0)` (validated; live has no negative balance); trigger `wallet_created_ledger_trigger` | |
+| `game_history` | `winner_id` nullable (NULL = draw); `+ game_id text` (unique when set), `+ end_reason`, `+ turns` | 1.x rows keep NULL in the new columns |
+| `profiles` triggers | `+ create_starter_deck_trigger` AFTER INSERT (fires after `add_starter_cards_trigger` and `create_player_currency_trigger`: AFTER triggers fire in name order) | never raises |
+| `auth.users` | `+ on_auth_user_created` AFTER INSERT → `handle_new_user()` | never raises; acts only on 2.0 sign-ups |
+
+Unchanged 1.x functions get only `SET search_path = public` (a10). Their bodies stay; b20 revokes client
+EXECUTE on them.
+
+---
+
+## 4. Starter deck
+
+* List (single source: `public.starter_deck_cards()`): 2 × each of 5 Nimble Sprite, 2 Shield Bearer,
+  15 Mana Wyrm, 38 Mana Siphon, 8 Lightning Bolt, 3 Water Elemental, 32 Arcane Guardian, 39 Defensive
+  Scout, 10 Arcane Intellect, 9 Healing Touch, 11 Glacial Burst, 1 Fire Elemental, 45 Arcane Protector,
+  7 Fireball, 4 Earth Golem = 30 cards, all from the sign-up collection (16 cards × 2; only Arcane
+  Explosion 18 is left out). No legendary. a20 stops with an error if any of these ids has another name
+  on production.
+* New profile → trigger → `ensure_active_deck`: the deck is created and activated. Wrapped in an
+  exception block: a failure logs a WARNING and the sign-up continues.
+* Backfill (a20, idempotent): for every profile without an active deck — activate the newest *playable*
+  deck (`deck_problem IS NULL`: exactly 30, ≤2 copies, ≤1 per legendary, every copy owned), else create
+  the Starter Deck. Production numbers: 63 players without decks + 4 with decks but none active. Local
+  result: `activated_existing=1, already_active=2, created_starter=13`; second run `already_active=16`.
+* Accounts older than the sign-up-cards trigger get exactly the missing starter copies topped up
+  (never lowered), so the Starter Deck is always playable.
+* Invariant from then on: every player has exactly one active, playable deck (`delete_deck` re-applies it).
+* Server fallback: `get_match_loadout` returns the starter list (`deck.source = 'starter_fallback'`,
+  `deck.problem = <code>`) if the active deck is not playable. `GameManager.createDefaultDeck()` is deleted.
+
+---
+
+## 5. Card backs
+
+### 5.1 Catalogue (seeded by a30; numbers live in `card_backs`)
+
+| id | slug | Name | Rarity | Unlock (exact rule) | Visual concept (Arcane Sanctum) | Animation |
+|---|---|---|---|---|---|---|
+| 1 | `sanctum-seal` | Sanctum Seal | common | Everyone (default, owned implicitly) | The evolution of today's back: Deep Violet `#24184F` field, Old Bronze `#9C6A24` double ring, Gilded Gold `#F2C14E` eight-point rune seal with the central eye, thin Moonstone filigree corners. | static (gloss/normal map only) |
+| 2 | `moonstone-ward` | Moonstone Ward | common | Store, **400 gold** | A pale Moonstone `#AEB6D6` crescent cradling a ward circle engraved into Void Indigo `#120F2E`, printed star motes, silver `#C9D3E6` frame. | static |
+| 3 | `frostglass-lattice` | Frostglass Lattice | common | Store, **600 gold** | A hexagonal crystal lattice in Mana Cyan `#57D4FF` over Deep Violet, frosted bevelled facets, silver frame (nod to the Frost Mage). | static |
+| 4 | `ember-sigil` | Ember Sigil | common | Store, **800 gold** | A stylised flame sigil in Gilded/Halo Gold `#FFE9A8` on dark bronze leather with ember-orange inlays and an engraved rune ring (nod to the Fire Mage). | static |
+| 5 | `ley-line-conduit` | Ley-Line Conduit | rare | Claim the reward of a **daily** challenge **7 times** (counted from a30 on) | A slate rune tablet crossed by Arcane Teal `#2EE6D6` ley lines meeting in a central node; Sapphire `#3D8BFF` rim. | one layer: a ley pulse travels along the lines every ~4 s (scrolling emissive mask) |
+| 6 | `astral-astrolabe` | Astral Astrolabe | rare | Claim the reward of a **weekly** challenge **4 times** | Brass astrolabe rings (Old Bronze/Gilded Gold) over a Void Indigo starfield with constellation lines; Sapphire rim. | one layer: the rings turn slowly at different speeds |
+| 7 | `amethyst-eclipse` | Amethyst Eclipse | epic | Pack drop: **2 %** per Basic pack, **6 %** per Premium pack; **guaranteed** once **7,500 gold** were spent on packs since the last epic-back drop; the drop is a random epic back the player does not own | A dark moon eclipsing a Hex Magenta `#E83FCB` / Amethyst `#A64DFF` sun, corona of runes; Amethyst rim. | corona flare + drifting star-mote particles + holographic sheen on tilt |
+| 8 | `phoenix-pyre` | Phoenix Pyre | epic | same as 7 | A Gilded Gold phoenix with spread wings rising from a violet-and-ember pyre; Amethyst rim. | flickering flame feathers (noise/flipbook) + rising ember particles + foil sheen |
+| 9 | `crown-of-the-sanctum` | Crown of the Sanctum | legendary | **100 wins against the Hard AI** (counted from a60 on); never for sale | The Sanctum's crown floating above a rotating rune circle, layered depth, Halo Gold god-rays, Sun Gold `#FFC93C` rim. | everything: parallax depth layers, god-rays, rotating rune ring, rising motes, full foil, a shock-ring pulse every ~6 s |
+
+Animation tiers: common static · rare one animated layer · epic + particles + holographic sheen ·
+legendary + parallax, god-rays, pulse. Low quality tier: every back renders as its static texture plus
+the rarity rim glow (no particles, no bloom). The renderer picks assets by `slug`; unknown slug →
+`sanctum-seal`.
+
+Why these numbers (economy: packs 100/300, AI win 15/25/40, PvP win 50, daily challenge 100/day,
+weekly 300 + 500/week): a common back costs 4–8 Basic packs, i.e. 2–4 days of casual play. Rare backs need
+at least 7 days (daily) or 2 weeks (two weekly challenges) of real play. An epic back costs ~5,000 gold
+of packs on average (Premium: 1/0.06 ≈ 17 packs; Basic: 50 packs) and at most 7,500 (pity), i.e. ~2–4
+weeks, and arrives as a surprise while the player is buying packs anyway. The legendary takes roughly
+15–25 hours of games against the strongest AI.
+
+Cheese resistance: purchases and drops are paid with server-held gold; challenge claims require
+completed challenges, which only rewarded games move (minimum length, same-opponent cap); Hard-AI wins
+cannot be traded or surrendered to (the AI never surrenders; a human surrender is a loss; PvP never
+counts); difficulty and outcome come from the server; counters are writable by no client.
+
+### 5.2 Unlock evaluation
+
+* `buy_card_back` (gold): wallet row locked, ownership inserted (`already_owned` if present), gold
+  deducted atomically (`not_enough_gold` rolls the grant back).
+* Pack drop: `buy_pack` → after paying → `_roll_pack_card_back(player, pack, price)`: pool = active
+  `pack_drop` backs not owned; empty pool → nothing counted; else `pack_gold_since_back_drop += price`;
+  drop if `random() < chance_by_pack[pack]` or counter ≥ `pity_gold`; on drop: grant a random back from the
+  pool and reset the counter. Returned in `buy_pack().cardBack`.
+* Challenge backs: `claim_challenge` increments `daily_/weekly_/total_challenge_claims` by the challenge's
+  `reset_period`, then `_evaluate_card_back_unlocks`; new backs in `claim_challenge().unlockedCardBacks`.
+* Legendary: `record_match_result` increments `hard_ai_wins` for a rewarded AI win at difficulty `hard`,
+  then evaluates; new backs in the per-player result (`unlockedCardBacks`) → `rewardEarned`.
+* `unlock_rule` shapes: `{"type":"challenge_claims","reset_period":"daily"|"weekly"|null,"count":N}`,
+  `{"type":"hard_ai_wins","count":N}`, `{"type":"pack_drop","chance_by_pack":{"1":0.02,"2":0.06},"pity_gold":7500}`.
+  Unlocks are evaluated against the counters, so lowering a threshold grants the back at the player's
+  next claim/match.
+
+---
+
+## 6. Access control in the 2.0 end state (after b20)
+
+| Table | anon | authenticated (RLS rows) | writes |
+|---|---|---|---|
+| `profiles` | SELECT all | SELECT all (public profile, leaderboard) | functions only |
+| `player_currency` | – | SELECT own | functions |
+| `player_cards` | – | SELECT own | `buy_pack`, starter top-up |
+| `decks`, `deck_cards` | – | SELECT own | `save_deck`, `delete_deck`, `set_active_deck`, triggers |
+| `player_challenges` | – | SELECT own | `accept/claim_challenge`, `get_my_challenges` (resets), `record_match_result` |
+| `game_history` | – | SELECT where player or opponent | `record_match_result` (1.x server: direct, service_role) |
+| `cards`, `card_packs`, `challenges`, `heroes`, `card_backs`, `game_rules`, `legal_documents` | SELECT | SELECT | SQL editor only |
+| `player_card_backs`, `player_progress`, `gold_transactions`, `legal_acceptances` | – | SELECT own | functions |
+| `match_results`, `username_changes` | – | – | functions |
+
+* Policies are SELECT-only, `TO anon, authenticated` or `TO authenticated`, written with
+  `(SELECT auth.uid())` (evaluated once per query).
+* Table grants: SELECT only; no sequence usable; anon EXECUTE only on `check_username`,
+  `username_problem`; authenticated EXECUTE exactly on the 16 client functions of section 7.2 (the b20
+  verification grid asserts both lists).
+* `ALTER DEFAULT PRIVILEGES FOR ROLE postgres` (public: tables, sequences, functions) no longer grants to
+  anon/authenticated, and new postgres functions no longer get PUBLIC EXECUTE. Future migrations must
+  grant explicitly. (`supabase_admin`'s defaults cannot be changed by postgres; irrelevant while
+  migrations run as postgres.)
+* `service_role` (game server) bypasses RLS and keeps table rights; it is given EXECUTE on the four
+  service functions.
+* Before b20 the 1.x tables keep their 1.x policies (players can still write gold, cards, rank —
+  owner decision: closed with the release).
+
+---
+
+## 7. Client contract (2.0 client data layer)
+
+### 7.1 Errors
+
+All functions raise `RAISE EXCEPTION '<code>'`. Through PostgREST/supabase-js the error is
+`{ code: 'P0001', message: '<code>', details: '<human text or null>', hint }` (HTTP 400). Map on
+`message`. Privilege errors: `code '42501'` (HTTP 401 anon / 403 authenticated), message
+`permission denied for …`; `not_signed_in` also uses `42501`.
+
+| Code | Raised by |
+|---|---|
+| `not_signed_in` | every client RPC without a session (`auth.uid()` NULL) |
+| `profile_missing` | `accept_terms`, `set_hero`, `set_username` → call `ensure_my_profile` first |
+| `unknown_pack`, `not_enough_gold` | `buy_pack`; `not_enough_gold` also `buy_card_back` |
+| `unknown_challenge`, `already_accepted`, `not_claimable` | `accept_challenge`, `claim_challenge` |
+| `deck_name_invalid`, `invalid_cards`, `unknown_card`, `too_many_copies`, `legendary_limit`, `deck_size`, `card_not_owned`, `deck_limit`, `deck_not_found` | `save_deck`; `set_active_deck` (`deck_not_found` + the deck_problem codes); `delete_deck` (`deck_not_found`) |
+| `unknown_hero` | `set_hero` |
+| `unknown_card_back`, `not_purchasable`, `already_owned`, `not_owned` | `buy_card_back`, `equip_card_back` |
+| `legal_version_mismatch`, `age_not_confirmed` | `accept_terms` |
+| `required`, `too_short`, `too_long`, `invalid_characters`, `reserved`, `taken`, `rename_too_soon` | `set_username` (same codes as `check_username().problem`) |
+
+### 7.2 Client RPCs (role `authenticated`; player = `auth.uid()`)
+
+| Function (supabase-js `rpc(name, args)`) | Returns | Notes |
+|---|---|---|
+| `ensure_my_profile()` | `{ profile: { id, username, rank, totalGames, wins, losses, draws, heroId, cardBackId, createdAt }, gold, legal: <legal>, created, usernameAdjusted }` | Call after every sign-in/session restore. Creates a missing profile (username from sign-up metadata, adjusted to the rules), mirrors an acceptance stored in `user_metadata.legal` (current versions, `age_confirmed: true`) into `legal_acceptances`. Idempotent. |
+| `accept_terms({ p_terms_version, p_privacy_version, p_age_confirmed })` | `<legal>` | Login prompt. Versions must be the current ones. |
+| `check_username({ p_username })` (also anon) | `{ username, available, problem }` | Registration form. |
+| `set_username({ p_username })` | `{ username }` | One player rename per 30 days. |
+| `buy_pack({ p_pack_id })` | `{ packId, cards: [{ id, name, mana_cost, attack, health, effect, image, rarity, type, isNew, owned }], goldBalance, cardBack: { id, slug, name, rarity } \| null }` | Card keys as 1.x `purchase_card_pack` plus `isNew`, `owned`. |
+| `get_my_challenges()` | rows `{ challenge_id, player_id, progress, completed, last_reset, reward_claimed, challenge_name, challenge_description, challenge_reward, challenge_condition_type, challenge_condition_value, challenge_reset_period, resets_at }` | Same columns as 1.x `get_player_challenges` + `resets_at`; applies expired resets first. |
+| `accept_challenge({ p_challenge_id })` | `{ challengeId, progress: 0, completed: false }` | |
+| `claim_challenge({ p_challenge_id })` | `{ challengeId, gold, goldBalance, unlockedCardBacks: [back] }` | Pays once. Daily/weekly rows stay claimed until reset; one-off rows are deleted (can be accepted again, as in 1.x). |
+| `save_deck({ p_deck_id: uuid \| null, p_name, p_cards: [{ cardId, quantity }], p_make_active?: false })` | `{ deckId, isActive }` | Atomic replace. Name 1–40 chars; exactly 30; ≤2 copies, ≤1 legendary; ≤ owned; ≤20 decks. New deck becomes active if `p_make_active` or no active deck. |
+| `delete_deck({ p_deck_id })` | `{ deletedId, activeDeckId }` | Deleting the active deck activates the newest playable one, or creates a Starter Deck. |
+| `set_active_deck({ p_deck_id })` | `{ activeDeckId }` | Only playable decks. |
+| `set_hero({ p_hero_id })` | `{ heroId }` | |
+| `get_my_card_backs()` | `{ equippedId, backs: [{ id, slug, name, rarity, unlockType, priceGold, description, owned, unlockedAt, source, progress: { current, target } \| null }] }` | Catalogue + ownership + progress in one call. |
+| `buy_card_back({ p_card_back_id })` | `{ cardBack, goldBalance }` | |
+| `equip_card_back({ p_card_back_id })` | `{ equippedId }` | |
+| `username_problem({ p_username })` (also anon) | `null` or code | Pure rule check (no uniqueness). |
+
+`<legal>` = `{ accepted, termsVersion, privacyVersion, acceptedAt, currentTermsVersion,
+currentPrivacyVersion, needsAcceptance }`. Only a new Terms version forces re-acceptance; a Privacy
+Policy change is a notice (`privacy_version_seen` in metadata, as `registration-consent.md` §3).
+
+### 7.3 Direct reads that stay
+
+`cards`, `card_packs`, `challenges`, `heroes`, `card_backs`, `game_rules`, `legal_documents` (all);
+`profiles` (leaderboard / public profile: `username, rank, wins, losses, draws, total_games, hero_id,
+card_back_id`); own `player_currency`, `player_cards` (with `card:cards(*)`), `decks` + `deck_cards`,
+`player_challenges`, `game_history` (with the two profile joins as today; `winner_id NULL` = draw; use
+`end_reason`, `turns`), `player_card_backs`, `player_progress`, `gold_transactions`, `legal_acceptances`.
+
+### 7.4 Mapping of the client's TRANSITIONAL calls (`mysteria-game/src/data/supabase/services.ts`)
+
+| Today | 2.0 |
+|---|---|
+| `auth.signUp` with `{ username, legal, privacy_version_seen }` | unchanged (the trigger creates profile + acceptance); then `ensure_my_profile()` |
+| `auth.acceptLegal` = `updateUser({ legal })` | `accept_terms(...)` (authoritative), then `updateUser` for the metadata copy |
+| `profiles.update({ hero_id })` | `set_hero` |
+| `purchase_card_pack(p_pack_id, p_user_id)` | `buy_pack(p_pack_id)` |
+| `get_player_challenges(p_player_id)` | `get_my_challenges()` |
+| `player_challenges.insert` / `award_challenge_completion` / row delete | `accept_challenge` / `claim_challenge` |
+| deck table writes, `setActiveDeck` updates | `save_deck`, `delete_deck`, `set_active_deck` |
+| cosmetics stubs | `get_my_card_backs`, `buy_card_back`, `equip_card_back` |
+| `MatchRecord.won = winner_id === me` | add `draw = winner_id === null` |
+
+---
+
+## 8. Accounts, usernames, legal acceptance
+
+* **Sign-up (2.0)**: `auth.signUp(email, password, { data: { username, legal: { terms_version,
+  privacy_version, age_confirmed, accepted_at, source: 'registration' }, privacy_version_seen } })`.
+  `on_auth_user_created` → `handle_new_user`: if metadata has a `legal` object → `_create_profile`
+  (requested name if allowed and free ignoring case, else the closest allowed free name, logged as
+  `signup_adjusted`) → profile triggers give 16 starter cards × 2, 500 gold (+ ledger row), active Starter
+  Deck → `_record_acceptance` (only if versions are current and `age_confirmed` is `true`). Two separate
+  exception blocks: malformed metadata never blocks the sign-up (tested).
+* **1.x sign-ups** (no `legal` in metadata) are left to `create_profile`, unchanged until b20.
+* **Failed / old logins without profile** (2 on production): no backfill; `ensure_my_profile` creates
+  the profile at their next 2.0 sign-in.
+* **Why the DB table and not the JWT/user metadata**: user metadata is writable by the user at any time
+  (`auth.updateUser`) and its `accepted_at` is client time. `legal_acceptances` is append-only, has server
+  time, and is what the game server checks (via `get_match_loadout`). The metadata copy is kept because
+  the owner asked for it and the client uses it for display. If the trigger on `auth.users` cannot be
+  created (privilege on production unverified), a40 prints a WARNING and `ensure_my_profile` does the
+  same work at first sign-in.
+* **Usernames**: `username_problem()` = rules (NULL = allowed): 3–20 chars, `^[A-Za-z0-9][A-Za-z0-9_-]*$`,
+  reserved: admin, administrator, mod, moderator, mysteria, system, support, operator, staff, server,
+  official, root, null, undefined, deleted, unknown, ai, bot, computer, the AI personas (ignis, maren,
+  sister_maren, nyx, nyx_the_seer, borin, borin_stonewall, ragna, ragna_ironfist, eira, eira_frost),
+  prefixes `admin-/_`, `moderator-/_`, `mysteria-/_`, and `ai-`/`-ai` affixes. Uniqueness ignoring case.
+  b10 renames existing violators (local fixture: `John Doe→John_Doe`, `Tomáš→Tomas`, `ab→ab_####`,
+  `admin→player`, `X<b>y</b>→Xbyb`, newer `Merlin→Merlin_####` (older `merlin` keeps it),
+  `Ignis→player_####`, 33-char name → first 20). The DB then refuses violations (CHECK + unique index).
+  The HTML-in-username XSS vector disappears with b10 (no `<`, `>`, `&`, quotes possible); the server must
+  still escape (section 11).
+
+---
+
+## 9. Game server contract
+
+### 9.1 Authentication (server.js)
+
+* Verify the Supabase access token with `jose`: if the project uses JWT signing keys, `jwtVerify(token,
+  createRemoteJWKSet(new URL(`${SUPABASE_URL}/auth/v1/.well-known/jwks.json`)), { issuer:
+  `${SUPABASE_URL}/auth/v1`, audience: 'authenticated', algorithms: ['ES256','RS256'] })`; with the legacy
+  shared secret `algorithms: ['HS256']` and `SUPABASE_JWT_SECRET`. Require `role === 'authenticated'`
+  and `sub`. **No fallback secret**: the process refuses to start if neither is configured.
+* `socket.userId = payload.sub`. The handshake `userId`/`username` are ignored (a mismatch is no longer
+  an error, just unused). Display names come from `get_match_loadout`.
+
+### 9.2 `get_match_loadout(p_user_id uuid) → jsonb` (service_role)
+
+```jsonc
+{ "ok": true, "error": null,               // or false + "profile_missing" | "legal_acceptance_required"
+  "userId": "…", "username": "Neo", "rank": 1000,
+  "hero": { "id": 1, "name": "Fire Mage", "ability_name": "…", "ability_description": "…", "ability_cost": 2, "image": "…" },
+  "cardBack": { "id": 2, "slug": "moonstone-ward", "name": "Moonstone Ward", "rarity": "common" },
+  "deck": { "id": "…" | null, "name": "…", "source": "active" | "starter_fallback", "problem": null | "<deck_problem code>" | "no_active_deck",
+            "total": 30, "cards": [ { /* cards row */ "id": 7, "name": "Fireball", …, "quantity": 2 } ] },
+  "legal": { /* <legal> */ } }
+```
+
+Call it for both players before creating a game (`joinGame` before queueing, `startAIGame` before the AI
+game). `ok: false` → refuse (section 10, `joinGameResponse` error).
+
+### 9.3 `record_match_result(...) → jsonb` (service_role)
+
+Arguments: `p_game_id text` (server game id, ≤100 chars), `p_mode 'pvp'|'ai'`, `p_player1 uuid` (seat 0
+/ the human in AI games), `p_player2 uuid|null`, `p_outcome 'player1'|'player2'|'draw'` (AI won =
+`player2`), `p_end_reason 'heroDefeated'|'surrender'|'disconnect'`, `p_turns int` (= `game.turnNumber`),
+`p_duration_seconds int`, `p_ai_difficulty 'easy'|'medium'|'hard'|null`, `p_player1_deck jsonb`,
+`p_player2_deck jsonb` (as today's `originalDeck`, stored in `game_history`).
+
+Returns (and stores in `match_results.summary`):
+
+```jsonc
+{ "gameId": "…", "mode": "pvp", "outcome": "player1", "endReason": "heroDefeated", "turns": 9,
+  "duplicate": false, "rewardBlockedReason": null,          // 'short_game' | 'same_opponent_cap'
+  "player1": { "playerId": "…", "result": "win", "countsForRewards": true, "rewardBlockedReason": null,
+               "gold": 50, "goldBalance": 1234, "rankBefore": 1000, "rankAfter": 1025, "rankDelta": 25,
+               "completedChallenges": [ { "challengeId": 2, "challengeName": "Daily Player", "reward": 100 } ],
+               "challengeProgress":   [ { "challengeId": 3, "challengeName": "Weekly Champion", "currentProgress": 4, "targetProgress": 10 } ],
+               "unlockedCardBacks":   [ { "id": 9, "slug": "crown-of-the-sanctum", "name": "Crown of the Sanctum", "rarity": "legendary" } ] },
+  "player2": { … } | null }
+```
+
+Errors: `invalid_argument` (bad mode/outcome/reason/turns, a draw not by `heroDefeated`, AI without
+difficulty), `self_match`, `unknown_player`. A repeated call with the same `p_game_id` (retry, double
+end) returns the stored summary with `"duplicate": true` and changes nothing — retry freely on network
+errors.
+
+### 9.4 Algorithm
+
+1. Validate. Insert the `match_results` row (`ON CONFLICT (game_id) DO NOTHING`); conflict → return the
+   stored summary. The primary key serialises concurrent duplicates.
+2. Lock both `profiles` rows `ORDER BY id FOR NO KEY UPDATE` (not `FOR UPDATE`: that conflicts with the
+   key-share locks foreign-key checks of concurrent inserts hold and deadlocked in the concurrency test),
+   then both wallets in id order. Lock order everywhere: profile → wallet → challenge rows → counters
+   (`claim_challenge`, `buy_pack`, `buy_card_back` take the wallet first too), so no lock cycle exists.
+3. `short_game` = `end_reason ∈ {surrender, disconnect}` and `turns < anti_abuse.min_turns` (4).
+4. For each human side: result `win|loss|draw`; PvP `same_opponent_cap` = count of this player's rewarded
+   games against this opponent with `created_at > now() − window_hours` (24) `≥ same_opponent_rewarded_games` (5).
+   Rewarded = not short and not capped.
+5. PvP only (also when not rewarded): `total_games+1`, `wins|losses|draws+1`, rank `+25` / `−25` (floor 0)
+   / `±0`. AI games never touch rank or stats (Privacy Policy §9).
+6. Rewarded only: gold from `game_rules.match_rewards` (`_gold_change`, reason `match_reward`, ref = game
+   id; a unique index makes a second payment impossible); challenge progress (`_apply_challenge_progress`:
+   resets expired daily/weekly rows first; `games_played +1`; `games_won +1` on win; `win_streak +1` on
+   win, `0` on loss **or draw**, ignored in AI games; only accepted, not completed rows); Hard-AI win →
+   `hard_ai_wins+1`; evaluate card back unlocks.
+7. Store flags + summary; PvP: insert `game_history` (`winner_id` NULL for a draw, `game_id`,
+   `end_reason`, `turns`, `game_duration`).
+
+---
+
+## 10. PROTOCOL.md amendment (proposed text for its owner)
+
+**§1.1** — replace the handshake paragraph:
+> `io(SERVER_URL, { auth: { token: '<supabase access token>' } })`. The server verifies the token
+> (signature, issuer, audience `authenticated`, expiry) and takes the user id from `sub`. `userId` and
+> `username` in the handshake are ignored. Display names in game messages are the validated usernames
+> from the database (AI opponents: persona names such as `Ignis (AI)`).
+
+**§2** — `joinGame` payload `{}` (old fields ignored); `startAIGame` unchanged. Both now load the
+player's loadout first. On refusal the server sends
+`joinGameResponse { status: 'error', code, message }` (plus the legacy `error` string), `code` ∈
+`legal_acceptance_required` (show the Terms prompt, call `accept_terms`, retry), `profile_missing`
+(call `ensure_my_profile`, retry), `already_searching`, `server_error`. A user is queued at most once;
+two sockets of one user are never matched with each other.
+
+**§3** — `rewardEarned` is sent once to each human player after every recorded game (also when nothing was
+earned, so the client can explain why):
+```jsonc
+{ "result": "win" | "loss" | "draw", "gold": 50, "goldBalance": 1234, "message": "…",
+  "countsForRewards": true, "rewardBlockedReason": null | "short_game" | "same_opponent_cap",
+  "rankBefore": 1000, "rankAfter": 1025, "rankDelta": 25,          // PvP only; AI: omitted
+  "completedChallenges": [ { "challengeId": 2, "challengeName": "Daily Player", "reward": 100 } ],
+  "challengeProgress":   [ { "challengeId": 3, "challengeName": "Weekly Champion", "currentProgress": 4, "targetProgress": 10 } ],
+  "unlockedCardBacks":   [ { "id": 9, "slug": "crown-of-the-sanctum", "name": "Crown of the Sanctum", "rarity": "legendary" } ] }
+```
+(`challengeName`/`reward`/`currentProgress`/`targetProgress` keep their 1.x names.) The legacy
+`gameOver { winner, reason: 'opponent_disconnected' }` message: `winner` stays the connected seat.
+
+**§4** — in `gameState`:
+* `"winner": 0 | 1 | null` — `null` while running **and for a draw**; new `"draw": false | true`.
+* `player.cardBack` and `opponent.cardBack`: `{ "id": 2, "slug": "moonstone-ward", "name": "Moonstone Ward",
+  "rarity": "common" }` — the equipped back of each side (AI: `sanctum-seal`). Set at game start, never
+  changes during the game.
+* `player.username` / `opponent.username`: from the database (never from the handshake).
+
+**§6.1** — replace "In PvP a disconnect end records no stats" with:
+> In PvP the game is recorded as a loss for the player who did not return (rank −25, `losses + 1`) and a
+> normal win for the other player. If both players are gone when the timer ends, nothing is recorded.
+> Ended before turn 4, it pays no rewards (§7).
+
+**§7** — reason table, `heroDefeated`: "If both heroes reached 0 together the game is a **draw**:
+`winner: null`, `draw: true` in the event and the state; recorded as a draw for both (no rank change, draw
+reward)." Add after the table:
+> **Rewards.** A game ended by `surrender` or `disconnect` while `turnNumber < 4` records the result,
+> stats and rank but pays no gold and moves no challenge or unlock progress (`rewardBlockedReason:
+> 'short_game'`). Two players get rewards from at most 5 games against each other per rolling 24 h
+> (`'same_opponent_cap'`). AI games pay 15 / 25 / 40 gold for a win and 5 / 10 / 15 for a draw (easy /
+> medium / hard), never change rank, and are not shown in the match history.
+
+**§11** — delete "A draw is recorded as a win for seat 0".
+
+---
+
+## 11. Server code changes (file / function level; not implemented here)
+
+| File / function | Change |
+|---|---|
+| `server.js` `authenticateToken` | `jose` verification as §9.1; no `'your-jwt-secret'` fallback (fail fast at start); `socket.userId = sub`; drop handshake username. Replace `jsonwebtoken` by `jose`. |
+| `server.js` REST | Remove `GET/POST /api/decks`, `GET /api/heroes`, `PATCH /api/profiles/hero` (unauthenticated today; replaced by RPCs/direct reads). Keep `GET /api/ping` without environment details in production. |
+| `server.js` `joinGame` / `startAIGame` handlers | Await `get_match_loadout`; refuse with structured `joinGameResponse` errors; per-user (not per-socket) lock against parallel starts. |
+| `GameManager.handlePlayerJoin` | Queue keyed by `userId`; a second socket of the same user replaces the queued one; never pair a user with themself. |
+| `GameManager.createGame` / `createAIGame` | `await` (fixes `PARITY.md` B2); build players from the loadout: `username`, `hero` (`ability_cost` from DB), `cardBack`, deck cards (expand `quantity`), keep the loadout on `game.players[i]`. |
+| `GameManager.loadPlayerDeck`, `createDefaultDeck`, `initializeDecks`, `loadHeroData` | Delete; replaced by `get_match_loadout` (starter fallback included). |
+| `GameManager.finishGame` | Both heroes dead → `winner = null`, `draw = true` (no seat-0 rule). |
+| `GameManager.handleDisconnect` / `handleGameTimeout` | Timeout with one player connected → `handleGameEnd` with the connected seat as winner, reason `disconnect`, and **record it** (drop the `endedByDisconnect` early return). Both disconnected → clean up, no record. |
+| `GameManager.handleGameEnd` | One call `record_match_result(gameId, mode, seat0UserId, seat1UserId|null, outcome, endReason, game.turnNumber, durationSeconds, difficulty, deck0, deck1)`; retry with the same id on network failure; emit `rewardEarned` per human player from `summary.player1/2` (§10). Keep `resultRecorded` guard. |
+| `GameManager.processRewardsAndChallenges`, `handleAIGameEnd`, `handlePvPGameEnd`, `updatePlayerStats`, `calculateNewRank` | Delete (logic moved to `record_match_result`; removes the read-modify-write gold and stats races). |
+| `GameManager.handlePlayerConnect` / online list | Usernames from `profiles` (DB), never from the handshake. |
+| `game/playerView.js` | Add `cardBack` per side, `draw`, `winner: null` on draw. |
+| Combat log (`combatLogMessages`) | Escape usernames (`&<>"'`) before building HTML (XSS; owner: ships with 2.0). |
+| `game/ai/difficulties.js` | `reward` becomes informational; `game_rules.match_rewards` is authoritative. |
+| `generateGameId` | Must stay unique per game (it is the idempotency key). |
+
+---
+
+## 12. Rollout and what the OLD client notices
+
+| Step | Action | Old 1.x client | Old 1.x server |
+|---|---|---|---|
+| 0 | phase 0 hotfix | works | works |
+| 1 | a10–a60 (any time) | works. Visible: a "Starter Deck" appears for new and deck-less players; new profile columns (`draws`, `card_back_id`) in `select *` | works (history/stats/gold direct writes) |
+| 2 | deploy 2.0 server + client | old cached clients: protocol changes (other teams); matches refused until the Terms are accepted (`legal_acceptance_required`) — the forced upgrade | replaced |
+| 3 | b10 | reads work; a 1.x registration with a rule-breaking name fails | – |
+| 4 | b20 | registration, pack purchase, deck save/delete/activate, challenge accept/claim, hero change fail with "permission denied"; reads work | (would still work: service_role) |
+
+Rollback: every file's ROLLBACK block (reverse order). b20's restores the exact 1.x policies and grants
+(from the live report); a40's trigger on `auth.users` can only be dropped by its owner — the block
+shows how to neutralise the function instead.
+
+---
+
+## 13. Assumptions about production (verify before applying)
+
+1. Live = dump + `20250429_add_new_cards.sql` (live report 2026-12-19). Card ids 1–45 unchanged — a20's
+   guard checks the 15 starter ids by name and aborts otherwise. Run `00b_verify_live_structure.sql` first.
+2. `decks.updated_at`/`created_at` NOT NULL (dump); `player_challenges.completed/reward_claimed` nullable
+   (handled with `IS TRUE` / `IS NOT TRUE`).
+3. The SQL editor runs as `postgres`, owner of all public objects, not a superuser; it can
+   `SELECT`/`DELETE` `auth.users` (phase 0 relies on it). Whether it may create a trigger on `auth.users`
+   is unverified (`00b`): a40 degrades to `ensure_my_profile` with a WARNING.
+4. Production data is clean (0 active decks ≠ 30, 0 decks with unowned cards, no negative gold, no
+   self-matches) — strict deck validation and the gold CHECK need no grandfathering.
+5. PostgreSQL 15.8: everything was run on `postgres:15.8-alpine`; no 16/17 syntax (`MAINTAIN`,
+   `MERGE … RETURNING`, `JSON_TABLE`, `ANY_VALUE`) is used. No extension needed.
+6. The game server uses the service-role key (bypasses RLS) and Supabase's default `service_role` grants.
+7. Counters for rare/legendary backs start at zero when a30/a60 are applied; earlier activity is not
+   counted.
+
+---
+
+## 14. Numbers and choices the owner may change
+
+| What | Value | Where to change |
+|---|---|---|
+| Common back prices | 400 / 600 / 800 gold | `card_backs.price_gold` |
+| Rare back thresholds | 7 daily claims / 4 weekly claims | `card_backs.unlock_rule.count` |
+| Epic drop | 2 % Basic, 6 % Premium, guaranteed after 7,500 gold of packs | `card_backs.unlock_rule` (ids 7, 8) |
+| Legendary | 100 Hard-AI wins | `card_backs.unlock_rule.count` (id 9) |
+| PvP rewards | win 50, draw 20 each, loss 0 | `game_rules['match_rewards']` |
+| AI rewards | win 15/25/40, draw 5/10/15 | `game_rules['match_rewards']` |
+| Rank | ±25, floor 0, draw 0; changes even for short/capped games | `game_rules['rank']` |
+| Short game | turnNumber < 4 (per-player turns, i.e. before the second player's second turn) | `game_rules['anti_abuse'].min_turns` |
+| Same-opponent cap | 5 rewarded games per pair per rolling 24 h (draws and losses count; whole reward incl. challenge progress blocked) | `game_rules['anti_abuse']` |
+| Draw and win streak | a draw resets `win_streak` | `_apply_challenge_progress` |
+| Rank boosting | not capped (one-way surrender after turn 4 still moves rank 25/game). Recommendation: also stop rank changes when `same_opponent_cap` applies | `record_match_result` |
+| Usernames | 3–20 chars (LEGAL-NOTES suggested 16; 20 keeps more existing names), reserved list, 1 rename / 30 days | `username_problem`, `set_username` |
+| Release clean-up | violators renamed automatically; oldest account keeps a case-duplicated name | b10 |
+| Starter top-up | old accounts without sign-up cards get the missing starter copies | a20 |
+| Backfill | players with decks but none active: newest *playable* deck activated, else Starter Deck | a20 |
+| Orphan logins (2) | no backfill; profile created at next sign-in | a40 |
+| Deck limits | ≤20 decks, name 1–40 chars | `save_deck` |
+| Last deck | deleting it creates a new Starter Deck (always an active deck) | `delete_deck` |
+| Public data | anon can still read all of `profiles` (Privacy Policy §4) incl. new `draws`, `card_back_id` | b20 policy |
+
+---
+
+## 15. Follow-ups for other owners
+
+* **Privacy Policy** (`remake-design/legal/privacy-policy.md`): §2 "Profile and progress" — add draws,
+  the gold transaction history, card back unlock progress, username change history; §4 public profile —
+  add draws and the selected card back; §9 / ToS §6 — AI matches are still not in the visible history and
+  do not change rank/stats, but an internal record exists (used for rewards, unlock progress and abuse
+  prevention, deleted with the account) — needs one sentence.
+* **`registration-consent.md` §5.4/5.5**: the server checks `legal_acceptances` through
+  `get_match_loadout`, not the JWT metadata; the client calls `accept_terms` at the login prompt (and
+  keeps `updateUser` for the metadata copy).
+* **Client data layer** (WP-DATA): §7.4 mapping; `ensure_my_profile` after sign-in; draw in match history.
+* **Server** (§11) and **PROTOCOL.md** (§10).
+
+---
+
+## 16. Local proof
+
+`bash db/tests/run_tests.sh` (Git Bash/Linux/macOS, Docker). It starts its own `postgres:15.8-alpine`
+container `mysteria-backend-design-pg15` (removed at the end; `KEEP=1` keeps it), builds a Supabase-like
+database (`db/tests/00_supabase_stub.sql`: roles, `auth.users`, `auth.uid()`, production default
+privileges; then the dump, `20250429_add_new_cards.sql`, phase 0 applied editor-style as `postgres`),
+creates legacy players (`10_legacy_fixture.sql`), runs the 1.x flows before and after the a-files
+(`20_old_client_flows.sql`), applies every migration **twice** the way the SQL editor does (whole file as
+one query, role `postgres`), and runs `30_new_backend.sql`, `40_concurrency.sh` (parallel sessions) and
+`50_after_release.sql`.
+
+Result on 2026-12-19: **227 checks, 0 failed** (25 legacy + 1.x before, 22 1.x after a-files, 120 2.0
+backend, 6 concurrency, 54 after release). Highlights: 10 parallel `buy_pack` with gold for 3 → exactly 3
+succeed, balance 0, ledger = balance; 5 parallel claims → paid once; 5 parallel identical results → one
+recording; 6 parallel results of one pair → consistent stats, cap respected (this test found and fixed a
+`FOR UPDATE` deadlock); 5 parallel back purchases → charged once; account deletion leaves no row in any
+public table.
