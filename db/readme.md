@@ -27,7 +27,11 @@
 Apply them in the Supabase SQL editor (whole file, one run). b10 and b20 run right after each
 other together with the 2.0 deploy (server and client at the same time), then b30. Between the
 a-files and b20 the 1.x write holes stay open (accepted; run-book §2.1). After b30 regenerate
-`game/ai/cardSnapshot.json` from the database.
+`game/ai/cardSnapshot.json` from the database. Owner's step-by-step run-book:
+`remake-design/handover/RUNBOOK-owner-db.md`.
+
+Assumption: `standard_conforming_strings = on` (the Postgres, Supabase and PostgREST default) —
+`save_deck`'s deck-name pattern uses `\uXXXX` escapes and fails with `42601` under `off`.
 
 Errors a 2.0 client may see from the new functions include `pack_unavailable` (`buy_pack`: the
 pack cannot be filled with its card count and rarities; nothing is charged) and `gold_limit` (a
