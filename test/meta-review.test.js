@@ -134,10 +134,10 @@ function switchableDb({ mode = 'v2', accepted = new Set([USERS.alice, USERS.bob]
     return { state, client: createFakeSupabase(handlers) };
 }
 
-async function assemble(fake, { dir = tmpDir(), recorderOptions = {}, settle = true } = {}) {
+async function assemble(fake, { dir = tmpDir(), recorderOptions = {}, settle = true, capsOptions = {} } = {}) {
     const log = silentLog();
     const db = createDb(fake.client, { timeoutMs: 500 });
-    const caps = new Capabilities(db, { log, confirmRetryMs: 1, probeTimeoutMs: 300 });
+    const caps = new Capabilities(db, { log, confirmRetryMs: 1, probeTimeoutMs: 300, ...capsOptions });
     if (settle) await caps.settle({ budgetMs: 500 });
     const legacy = createLegacyBackend({ db, log });
     const queue = new ResultQueue({ dir, log });
@@ -223,7 +223,8 @@ test('M-1d: právní brána po přechodu available -> "nenalezeno" zůstane zav�
         ? Promise.reject(new DbError('missing', 'PGRST205', 'probe legal_acceptances: not found', 404))
         : original(builder, label, options));
     await mixedEnv.caps.settle({ budgetMs: 500 });
-    assert.equal(mixedEnv.caps.state('legalAcceptances'), 'missing');
+    // "not found" on a database that has 2.0 objects is unknown, never missing (re-check NEW-L1)
+    assert.equal(mixedEnv.caps.state('legalAcceptances'), 'unknown');
     assert.equal(mixedEnv.caps.state('matchLoadout'), 'available');
     await assert.rejects(mixedEnv.loadouts.get(USERS.bob));
 });
@@ -481,6 +482,15 @@ test('M-4: fronta ze starší verze (pending-results.json) se načte a nikdy nej
     assert.equal(queue.get('old-1').attemptedV2, true);
     assert.ok(!fs.existsSync(path.join(dir, 'pending-results.json')));
     assert.equal(new ResultQueue({ dir, log: silentLog() }).load(), 1);
+    // the same game in the journal (never sent) and in an old file: the old copy may have been sent
+    fs.writeFileSync(path.join(dir, 'pending-results.json'), JSON.stringify([{ result: pvp('old-1') }]));
+    fs.writeFileSync(path.join(dir, 'pending-results.jsonl'),
+        `${JSON.stringify({ op: 'put', entry: { result: pvp('old-1'), attemptedV2: false } })}\n`);
+    const both = new ResultQueue({ dir, log: silentLog() });
+    assert.equal(both.load(), 1);
+    assert.equal(both.get('old-1').attemptedV2, true);
+    assert.equal(new ResultQueue({ dir, log: silentLog() }).load() && JSON.parse(
+        fs.readFileSync(path.join(dir, 'pending-results.jsonl'), 'utf8').trim()).entry.attemptedV2, true);
 });
 
 test('INFO: .gitignore se zapíše jen do adresáře fronty, který server sám vytvořil', () => {
@@ -501,6 +511,133 @@ test('INFO: dodatečný rewardEarned nese gameId a v procesu se pošle nejvýš 
     assert.equal(deliver(pvp('g-1'), { ...summary, duplicate: true }), 0);
     assert.equal(sent.length, 1);
     assert.deepEqual([sent[0].payload.gameId, sent[0].payload.delayed, sent[0].payload.gold], ['g-1', true, 50]);
+});
+
+test('LOW-D: dodatečný rewardEarned dostane klient 1.x jen, když něco získal (PROTOCOL §7)', () => {
+    const sent = [];
+    const v2 = { connected: true, protocolVersion: 2, emit: (event, payload) => sent.push({ to: 'v2', payload }) };
+    const v1 = { connected: true, protocolVersion: 1, emit: (event, payload) => sent.push({ to: 'v1', payload }) };
+    const deliver = createLateRewardDelivery({ sessions: { get: id => ({ [USERS.alice]: v2, [USERS.bob]: v1 })[id] || null } });
+    // re-check S8: nothing earned -> the 2.0 client is told, the 1.x client is not
+    assert.equal(deliver(pvp('g-s8'), { player1: { result: 'win', gold: 0 }, player2: { result: 'loss', gold: 0 } }), 1);
+    assert.deepEqual(sent.map(entry => entry.to), ['v2']);
+    // gold or a progressed / completed challenge: the 1.x client gets it too
+    deliver(pvp('g-gold'), { player1: { result: 'win', gold: 0 }, player2: { result: 'loss', gold: 5 } });
+    deliver(pvp('g-prog'), { player1: { result: 'win', gold: 0 }, player2: { result: 'loss', gold: 0, challengeProgress: [{ id: 'c1' }] } });
+    deliver(pvp('g-done'), { player1: { result: 'win', gold: 0 }, player2: { result: 'loss', gold: 0, completedChallenges: [{ id: 'c2' }] } });
+    assert.deepEqual(sent.filter(entry => entry.to === 'v1').map(entry => entry.payload.gameId), ['g-gold', 'g-prog', 'g-done']);
+});
+
+// =====================================================================================
+// Re-check NEW-L1  a 2.0 database never goes through LEGACY (recheck-srv/meta/attack-m1-variants.js restart2)
+// =====================================================================================
+
+test('NEW-L1: po restartu proti 2.0 DB, která hlásí „nenalezeno“, výsledek nikdy nezkoušený zůstane ve frontě (značka db-seen-v2.json)', async () => {
+    const dir = tmpDir();
+    const seen = { seenFile: path.join(dir, 'db-seen-v2.json'), databaseUrl: 'https://db-one.example' };
+    // process 1: the database answers as 2.0 -> the marker is written beside the queue
+    const fake = switchableDb();
+    const env1 = await assemble(fake, { dir, capsOptions: seen });
+    assert.equal(env1.caps.state('recordMatchResult'), 'available');
+    assert.equal(JSON.parse(fs.readFileSync(seen.seenFile, 'utf8')).databaseUrl, 'https://db-one.example');
+    // a result queued and never sent (the database was down when the game ended)
+    env1.queue.load();
+    await env1.queue.put({ result: pvp('never-sent'), attemptedV2: false, firstQueuedAt: Date.now() });
+
+    // process 2: get_match_loadout / record_match_result (and everything else) answer "not found"
+    fake.state.mode = 'legacy';
+    const env2 = await assemble(fake, { dir, capsOptions: seen });
+    env2.recorder.start();
+    for (let i = 0; i < 5; i++) await env2.caps.refresh();
+    assert.equal(env2.caps.state('recordMatchResult'), 'unknown');
+    assert.equal(env2.caps.state('matchLoadout'), 'unknown');
+    assert.equal(await env2.recorder.record(pvp('new-one')), null);
+    await wait(50);
+    assert.equal(fake.state.legacyWrites, 0, 'nothing through LEGACY');
+    assert.deepEqual(env2.queue.list().map(entry => entry.result.gameId).sort(), ['never-sent', 'new-one']);
+    assert.ok(alerts(env2.log).some(line => line.includes('2.0 database')));
+    // the database is back: both are recorded by record_match_result
+    fake.state.mode = 'v2';
+    await env2.caps.refresh();
+    env2.recorder.kick();
+    await until(() => env2.queue.size() === 0);
+    assert.equal(fake.state.v2Payments, 2);
+    env2.recorder.stop();
+
+    // the marker belongs to its database: another database URL decides by the probes again
+    const other = switchableDb({ mode: 'legacy' });
+    const env3 = await assemble(other, { dir, capsOptions: { ...seen, databaseUrl: 'https://db-two.example' } });
+    assert.equal(env3.caps.state('recordMatchResult'), 'missing');
+});
+
+test('NEW-L1: částečně migrovaná DB (právní tabulky ano, record_match_result „nenalezeno“) není 1.x — žádný LEGACY ani bez značky', async () => {
+    const fake = switchableDb();
+    fake.state.probeOverride = () => pgError('PGRST202', 'Could not find the function public.record_match_result', 404);
+    const env = await assemble(fake);
+    for (let i = 0; i < 4; i++) await env.caps.refresh();
+    assert.equal(env.caps.state('legalAcceptances'), 'available');
+    assert.equal(env.caps.state('recordMatchResult'), 'unknown');
+    env.recorder.start();
+    assert.equal(await env.recorder.record(pvp('partial')), null);
+    assert.equal(fake.state.legacyWrites, 0);
+    assert.ok(env.queue.has('partial'));
+    env.recorder.stop();
+});
+
+// =====================================================================================
+// Re-check NEW-L2 / NEW-L3  result queue (recheck-srv/meta/queue-recovery-profile.js, attack-queue2.js import)
+// =====================================================================================
+
+test('NEW-L2: vyprázdnění fronty 2000 výsledků přepíše deník nejvýš jednou (ne stokrát); stav po restartu sedí', async () => {
+    const dir = tmpDir();
+    const lines = [];
+    for (let i = 0; i < 2000; i++) {
+        lines.push(JSON.stringify({ op: 'put', entry: { result: pvp(`q-${i}`), attemptedV2: true, firstQueuedAt: Date.now() } }));
+    }
+    fs.writeFileSync(path.join(dir, 'pending-results.jsonl'), `${lines.join('\n')}\n`);
+    const queue = new ResultQueue({ dir, log: silentLog() });
+    assert.equal(queue.load(), 2000);
+    const removals = [];
+    for (let i = 0; i < 2000; i++) {
+        removals.push(queue.remove(`q-${i}`));
+        // a game that ends during the drain
+        if (i === 1500) removals.push(queue.put({ result: pvp('during-drain'), attemptedV2: false, firstQueuedAt: Date.now() }));
+    }
+    await Promise.all(removals);
+    await queue.idle();
+    assert.ok(queue.compactions <= 1, `compactions: ${queue.compactions}`);
+    const reloaded = new ResultQueue({ dir, log: silentLog() });
+    assert.equal(reloaded.load(), 1);
+    assert.ok(reloaded.has('during-drain'));
+
+    // steady traffic (put + del per game) still compacts, about once per 1000 journal lines
+    const steady = new ResultQueue({ dir: tmpDir(), log: silentLog() });
+    steady.load();
+    for (let i = 0; i < 1500; i++) {
+        steady.put({ result: pvp(`s-${i}`), attemptedV2: true, firstQueuedAt: Date.now() });
+        steady.remove(`s-${i}`);
+        if (i % 100 === 99) await steady.idle();
+    }
+    await steady.idle();
+    assert.ok(steady.compactions >= 2 && steady.compactions <= 3, `compactions: ${steady.compactions}`);
+    assert.ok(fs.readFileSync(steady.pendingPath, 'utf8').trim().split('\n').length <= 1200);
+});
+
+test('NEW-L3: poškozený starý pending-results.json bez .jsonl: jasné [ALERT], soubor odložený, žádné ENOENT', async () => {
+    const dir = tmpDir();
+    fs.writeFileSync(path.join(dir, 'pending-results.json'), '[{"result": {"gameId": "x"');
+    const log = silentLog();
+    const queue = new ResultQueue({ dir, log });
+    assert.equal(queue.load(), 0);
+    const files = fs.readdirSync(dir);
+    assert.ok(files.some(name => name.startsWith('pending-results.json.damaged-')), files.join(', '));
+    assert.ok(!files.includes('pending-results.json'));
+    const alert = alerts(log).join('\n');
+    assert.match(alert, /pending-results\.json .*cannot be read.*moved to pending-results\.json\.damaged-/);
+    assert.doesNotMatch(alert, /ENOENT/);
+    // new results are queued as usual
+    await queue.put({ result: pvp('after'), attemptedV2: false, firstQueuedAt: Date.now() });
+    assert.equal(new ResultQueue({ dir, log: silentLog() }).load(), 1);
 });
 
 // =====================================================================================

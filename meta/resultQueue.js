@@ -8,8 +8,12 @@
 //   arrive while a write is running go out together, with one fsync. put() resolves
 //   once its line is on disk. A put costs one small append, whatever the queue size
 //   (SECURITY review M-4). The journal is compacted (rewritten with only the live
-//   entries, temporary file + fsync + rename) once it holds far more lines than
-//   entries. The in-memory state changes at once; the file follows in order.
+//   entries, temporary file + fsync + rename) in the background, one compaction at
+//   a time, and only after it has grown by at least `compactEveryLines` lines and by
+//   at least as many lines as the last compaction wrote — so a compaction is paid
+//   for by the lines before it, and draining a long queue rewrites it about once,
+//   not once per few deletions (re-check NEW-L2). The in-memory state changes at
+//   once; the file follows in order.
 //   It is read back at start-up, so a result survives a crash or a restart as long
 //   as the directory survives (MATCH_QUEUE_DIR; on Render a persistent disk).
 // * failed-results.jsonl — results that are never retried: refused by the database,
@@ -31,7 +35,7 @@ const DEFAULT_MAX_ENTRIES = 5000;
 class QueueFullError extends Error {}
 
 class ResultQueue {
-    constructor({ dir, log = console, maxEntries = DEFAULT_MAX_ENTRIES }) {
+    constructor({ dir, log = console, maxEntries = DEFAULT_MAX_ENTRIES, compactEveryLines = 1000 }) {
         this.dir = dir;
         this.log = log;
         this.fs = fs;
@@ -40,6 +44,10 @@ class ResultQueue {
         this.batch = null;                // lines waiting for the next write
         this.entries = new Map();   // gameId -> { result, attemptedV2, firstQueuedAt, attempts, nextAttemptAt, lastError }
         this.journalLines = 0;
+        this.compactEveryLines = compactEveryLines;
+        this.compactedLines = 0;   // lines the last compaction wrote
+        this.compacting = false;
+        this.compactions = 0;      // background compactions so far (logs, tests)
         this.dirReady = false;
         this.warnedFull = false;
     }
@@ -63,6 +71,7 @@ class ResultQueue {
 
     // Loads what an earlier process left behind. Damaged lines are reported with
     // [ALERT]; the file is copied aside before it is compacted, nothing is lost.
+    // An unreadable old-format file is moved aside and reported the same way.
     load() {
         this.ensureDir();
         this.entries.clear();
@@ -88,13 +97,13 @@ class ResultQueue {
                 damaged += 1;
             }
         }
-        damaged += this._importOldFile();
         if (damaged) {
             const aside = `${this.pendingPath}.damaged-${Date.now()}`;
             this.fs.copyFileSync(this.pendingPath, aside);
             this.log.error(`[ALERT] [meta] result queue: ${damaged} damaged line(s) in ${PENDING_FILE}; `
                 + `the file was copied to ${path.basename(aside)} and the readable entries kept`);
         }
+        this._importOldFile();
         this._compactSync();
         return this.entries.size;
     }
@@ -111,18 +120,22 @@ class ResultQueue {
             list = null;
         }
         if (!Array.isArray(list)) {
-            this.fs.renameSync(oldPath, `${oldPath}.damaged-${Date.now()}`);
-            return 1;
+            const aside = `${oldPath}.damaged-${Date.now()}`;
+            this.fs.renameSync(oldPath, aside);
+            this.log.error(`[ALERT] [meta] result queue: ${OLD_PENDING_FILE} (queue of an earlier build) cannot be read; `
+                + `it was moved to ${path.basename(aside)} and nothing was imported from it. Check it by hand.`);
+            return;
         }
         for (const entry of list) {
-            if (entry && entry.result && typeof entry.result.gameId === 'string' && !this.entries.has(entry.result.gameId)) {
-                this.entries.set(entry.result.gameId, this._fresh({ ...entry, attemptedV2: true }));
-            }
+            if (!entry || !entry.result || typeof entry.result.gameId !== 'string') continue;
+            const known = this.entries.get(entry.result.gameId);
+            // the same game in both files: the old copy may have been sent already
+            if (known) known.attemptedV2 = true;
+            else this.entries.set(entry.result.gameId, this._fresh({ ...entry, attemptedV2: true }));
         }
         this._compactSync();
         this.fs.renameSync(oldPath, `${oldPath}.imported-${Date.now()}`);
         this.log.info(`[meta] result queue: ${list.length} result(s) imported from ${OLD_PENDING_FILE}`);
-        return 0;
     }
 
     size() {
@@ -185,9 +198,13 @@ class ResultQueue {
     _journal(record) {
         this.journalLines += 1;
         const written = this._write(this.pendingPath, JSON.stringify(record));
-        if (this.journalLines > 2 * this.entries.size + 64) {
+        const grown = this.journalLines - this.compactedLines;
+        if (!this.compacting && grown >= Math.max(this.compactEveryLines, this.compactedLines)) {
+            this.compacting = true;
             this.chain = this.chain.then(() => this._compact()).catch(error => {
                 this.log.error(`[ALERT] [meta] result queue compaction failed: ${error.message}`);
+            }).finally(() => {
+                this.compacting = false;
             });
         }
         return written;
@@ -225,16 +242,29 @@ class ResultQueue {
         }
     }
 
-    _snapshotLines() {
-        return this.list().map(entry => JSON.stringify({
+    _snapshotLine(entry) {
+        return JSON.stringify({
             op: 'put', entry: { result: entry.result, attemptedV2: entry.attemptedV2, firstQueuedAt: entry.firstQueuedAt }
-        }));
+        });
+    }
+
+    _snapshotLines() {
+        return this.list().map(entry => this._snapshotLine(entry));
     }
 
     // Rewrites the journal with only the live entries (runs in the write chain).
+    // The snapshot is serialised in slices, so a large queue does not freeze the game
+    // loop. Changes made meanwhile are journaled after the new file is in place, and
+    // replaying them over the snapshot gives the current state.
     async _compact() {
         this.ensureDir();
-        const lines = this._snapshotLines();
+        const startLines = this.journalLines;
+        const entries = this.list();
+        const lines = [];
+        for (let i = 0; i < entries.length; i++) {
+            lines.push(this._snapshotLine(entries[i]));
+            if (i % 250 === 249) await new Promise(resolve => setImmediate(resolve));
+        }
         const tmp = `${this.pendingPath}.tmp`;
         const handle = await fsp.open(tmp, 'w', 0o600);
         try {
@@ -244,7 +274,10 @@ class ResultQueue {
             await handle.close();
         }
         await fsp.rename(tmp, this.pendingPath);
-        this.journalLines = lines.length;
+        // lines journaled during the compaction are appended to the new file afterwards
+        this.journalLines = lines.length + (this.journalLines - startLines);
+        this.compactedLines = lines.length;
+        this.compactions += 1;
     }
 
     // At start-up, before any asynchronous write.
@@ -261,6 +294,7 @@ class ResultQueue {
         }
         this.fs.renameSync(tmp, this.pendingPath);
         this.journalLines = lines.length;
+        this.compactedLines = lines.length;
     }
 
     _fresh(stored) {

@@ -137,6 +137,7 @@ class FakeGameManager {
         this.options = options;
         this.calls = [];
         this.reconnectable = new Set();
+        this.userGames = new Map();   // userId -> gameId of a running game (as GameManager)
         this.onJoinQueue = null;
     }
 
