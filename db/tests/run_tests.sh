@@ -61,7 +61,7 @@ MIGRATIONS_B=(
   20261219_b30_at-2.0-release_targeting-rebalance.sql
 )
 
-cleanup() { docker rm -f "$C" >/dev/null 2>&1 || true; }
+cleanup() { docker rm -fv "$C" >/dev/null 2>&1 || true; }
 cleanup
 if [ "${KEEP:-0}" != "1" ]; then trap cleanup EXIT; fi   # KEEP=1 leaves the container for debugging
 
@@ -162,22 +162,30 @@ UNCHANGED="has_table_privilege('anon', 'public.zz_no_rls', 'SELECT')
 
 # (a) a session holds the tables: the server's capability probe still answers at once;
 #     b20 gives up after 5 s and nothing changed
-docker exec -e PGAPPNAME=b20-lock-holder "$C" psql -U supabase_admin -d postgres -X -q -c "begin" \
+# the holder runs inside the container (docker exec -d), so host latency cannot delay it
+docker exec -d -e PGAPPNAME=b20-lock-holder "$C" psql -U supabase_admin -d postgres -X -q -c "begin" \
   -c "lock table public.player_currency, public.profiles, public.match_results, public.game_rules in access exclusive mode" \
-  -c "select pg_sleep(60)" -c "commit" >/dev/null 2>&1 &
-HOLDER=$!
-for _ in $(seq 1 60); do   # wait until the lock is really held
-  [ "$(su_sql "select count(*) from pg_locks l join pg_stat_activity a on a.pid = l.pid
-                where a.application_name = 'b20-lock-holder' and l.relation = 'public.player_currency'::regclass
-                  and l.mode = 'AccessExclusiveLock' and l.granted")" = 1 ] && break
+  -c "select pg_sleep(120)" -c "commit"
+held=0
+for _ in $(seq 1 60); do   # wait until all four locks are really held
+  held="$(su_sql "select count(*) from pg_locks l join pg_stat_activity a on a.pid = l.pid
+                   where a.application_name = 'b20-lock-holder' and l.locktype = 'relation'
+                     and l.mode = 'AccessExclusiveLock' and l.granted
+                     and l.relation in ('public.player_currency'::regclass, 'public.profiles'::regclass,
+                                        'public.match_results'::regclass, 'public.game_rules'::regclass)")"
+  [ "$held" = 4 ] && break
   sleep 1
 done
+check "lock holder for the next three checks holds its 4 locks" "'$held' = '4'" "held=$held"
+if [ "$held" != 4 ]; then
+  su_sql "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'b20-lock-holder'" >/dev/null
+  echo "lock holder never got its lock - stage 7 cannot run"; exit 1
+fi
 probe="$(docker exec "$C" psql -U supabase_admin -d postgres -X -q -At -c "set lock_timeout = '1s'" -c "set role service_role" \
   -c "select public.record_match_result('', 'capability-probe', '00000000-0000-0000-0000-000000000000', null, 'draw', 'capability-probe', 0, 0, null, '[]', '[]')" 2>&1 || true)"
 pr=f; if echo "$probe" | grep -q "ERROR: *invalid_argument"; then pr=t; fi
 out="$(editor_apply "$B20")" && rc=0 || rc=$?
 su_sql "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'b20-lock-holder'" >/dev/null
-wait "$HOLDER" || true
 lt=f; if [ "$rc" != 0 ] && echo "$out" | grep -q "lock timeout"; then lt=t; fi
 check "capability probe while profiles, wallets, match_results and game_rules are locked: invalid_argument at once (no lock wait)" "'$pr'::boolean" "$probe"
 check "b20 behind a busy table: stops with a lock timeout" "'$lt'::boolean" "rc=$rc $(echo "$out" | grep ERROR | head -n 2)"
@@ -204,6 +212,35 @@ check "b20: a function marked [client:authenticated] stays callable by players o
       "has_function_privilege('authenticated', 'public.zz_marked_rpc()', 'EXECUTE')
        and not has_function_privilege('anon', 'public.zz_marked_rpc()', 'EXECUTE')" ""
 su_sql "DROP TABLE public.zz_no_rls; DROP FUNCTION public.zz_marked_rpc(); DROP FUNCTION public.zz_unmarked_rpc();" >/dev/null
+
+# (d) the commented ROLLBACK blocks of a40 and b20 run as postgres (editor style); each
+#     ends in ROLLBACK here instead of COMMIT, so the database stays as it is
+rollback_block() {  # rollback_block <migration file> <check query>: the block, uncommented, ending in the check + ROLLBACK
+  sed -n '/^-- ROLLBACK (/,$p' "$SERVER/db/migrations/$1" | sed -n '/^-- BEGIN;/,/^-- COMMIT;/p' | sed -E 's/^-- ?//' \
+    | sed "s|^COMMIT;|DO \$rb\$ BEGIN IF ($(echo "$2" | tr '\n' ' ')) THEN RAISE NOTICE 'RB_CHECK=true'; ELSE RAISE NOTICE 'RB_CHECK=false'; END IF; END \$rb\$; ROLLBACK;|"
+}
+rollback_block 20261219_a40_before-2.0_accounts-and-legal.sql \
+  "to_regprocedure('public.ensure_my_profile()') IS NULL AND to_regclass('public.legal_acceptances') IS NULL" \
+  | docker exec -i "$C" sh -c 'cat > /tmp/rb_a40.sql'
+rollback_block 20261219_b20_at-2.0-release_lockdown.sql \
+  "has_table_privilege('authenticated', 'public.profiles', 'UPDATE')
+   AND has_sequence_privilege('authenticated', 'public.challenges_id_seq', 'USAGE')
+   AND NOT has_sequence_privilege('anon', 'public.gold_transactions_id_seq', 'USAGE')
+   AND NOT has_sequence_privilege('authenticated', 'public.legal_acceptances_id_seq', 'USAGE')
+   AND NOT has_sequence_privilege('authenticated', 'public.username_changes_id_seq', 'USAGE')" \
+  | docker exec -i "$C" sh -c 'cat > /tmp/rb_b20.sql'
+for f in a40 b20; do
+  out="$(editor_apply "/tmp/rb_$f.sql")" && rc=0 || rc=$?
+  rb=f; if [ "$rc" = 0 ] && echo "$out" | grep -q "RB_CHECK=true"; then rb=t; fi
+  case "$f" in
+    a40) name="a40 ROLLBACK block runs as postgres (auth trigger kept, its function a no-op; everything else dropped)";;
+    b20) name="b20 ROLLBACK block runs as postgres; reopens the 1.x writes but not the 2.0 sequences";;
+  esac
+  check "$name" "'$rb'::boolean" "rc=$rc $(echo "$out" | grep -E 'ERROR|RB_CHECK' | head -n 2)"
+done
+check "after the ROLLBACK block tests: nothing changed (they ended in ROLLBACK)" \
+      "to_regprocedure('public.ensure_my_profile()') IS NOT NULL
+       and not has_table_privilege('authenticated', 'public.profiles', 'UPDATE')" ""
 
 echo; echo "== summary"
 docker exec "$C" psql -U supabase_admin -d postgres -X -P pager=off -c \

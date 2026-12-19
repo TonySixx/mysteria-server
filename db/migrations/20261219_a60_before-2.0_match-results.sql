@@ -547,7 +547,7 @@ BEGIN
         IF v_rewarded THEN
             v_gold := GREATEST(COALESCE(CASE WHEN v_is_ai THEN (v_rewards -> 'ai' -> p_ai_difficulty ->> v_result)::integer
                                              ELSE (v_rewards -> 'pvp' ->> v_result)::integer END, 0), 0);
-            v_gold := LEAST(v_gold, 2147483647 - COALESCE(v_balance, 0));
+            v_gold := LEAST(v_gold::bigint, 2147483647::bigint - COALESCE(v_balance, 0))::integer;
         END IF;
         IF v_gold > 0 THEN
             v_balance := public._gold_change(v_me, v_gold, 'match_reward', p_game_id);
@@ -572,7 +572,7 @@ BEGIN
             'playerId', v_me, 'result', v_result,
             'countsForStats', v_stats, 'countsForRewards', v_rewarded, 'rewardBlockedReason', v_reason,
             'gold', v_gold, 'goldBalance', COALESCE(v_balance, 0),
-            'rankBefore', v_before, 'rankAfter', v_after, 'rankDelta', v_after - v_before,
+            'rankBefore', v_before, 'rankAfter', v_after, 'rankDelta', v_after::bigint - v_before,   -- (bigint: a rank written through the 1.x hole may be -2^31)
             'completedChallenges', v_ch -> 'completed', 'challengeProgress', v_ch -> 'progress',
             'unlockedCardBacks', v_backs);
         v_summary := v_summary || jsonb_build_object('player' || s, v_side);

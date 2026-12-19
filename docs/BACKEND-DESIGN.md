@@ -25,7 +25,7 @@ decision wins (section 5).
 | Gold | Changed only by `_gold_change` (one atomic conditional `UPDATE`, never below 0, `CHECK (gold_amount >= 0)`), every change booked in `gold_transactions` (ledger, reconciled at release so ledger sum = balance). |
 | Match results | One service-role call `record_match_result` per match; idempotent by game id; locks both players in id order; stats, rank, gold, challenges, unlock progress and history in one transaction. |
 | Draw | Real draw: `winner_id NULL`, `draws + 1`, rank unchanged, both get the draw reward (PvP 20, AI 5/10/15). |
-| Disconnect | After the 30 s reconnect window: loss for the leaver, normal win for the other player. Both gone: nothing recorded. |
+| Disconnect | After the 30 s reconnect window: loss for the leaver, normal win for the other player. Both gone: the player whose 30 s ran out first loses (recorded as a normal `disconnect`, §10). |
 | Anti-abuse (owner rules) | Decided once per game. **Short game** (surrender/disconnect with `turnNumber < 4`): the player who left takes a normal loss (rank −25, losses +1, total +1, win streak broken) without rewards; the other player gets nothing at all (no rank, no win, no gold, no progress). A short game ended by a hero dying is a normal game. **Same two players**: after 5 counted games in a rolling 24 h further games count for nobody (no rank, no W/L/D, no total, no streak change, no gold, no progress) and are only kept in the history, flagged. **AI**: at most 20 rewarded AI wins per player per rolling 24 h; beyond that AI games give no gold / challenge / unlock progress. Numbers in `game_rules.anti_abuse`. Self-match refused (server and DB). |
 | Starter deck | Every new profile gets an active 30-card "Starter Deck" (trigger); backfill for existing players; also the server's fallback list. |
 | Card backs | 9 designs, catalogue in `card_backs`, ownership `player_card_backs`, equipped `profiles.card_back_id`, counters `player_progress` (server-computed). |
@@ -71,20 +71,29 @@ username functions are open from a50/a40.
 
 ### 2.1 Owner run-book
 
-Paste each file whole into the SQL editor and run it once. Every file is one transaction: if it stops
-with an error, **nothing** was changed.
+The owner's step-by-step run-book (plain steps for the Supabase SQL editor, what to look at in each
+file's grid, what to do on each kind of error, the two read-only previews and the correction template)
+is **`remake-design/handover/RUNBOOK-owner-db.md`**. In short:
 
-* **"canceling statement due to lock timeout"** (any file): a game session was using a table at that
-  moment. Nothing changed. Run the same file again a minute later. (Each file waits at most 5 s for a
-  table and runs at most 60 s.)
+* Order: phase 0 (done) → a10, a20, a30, a40, a50, a60, a70 (any time before the release) → deploy 2.0
+  → b10, b20 (right after b10), b30. Every file is one transaction and safe to run twice.
+* After each file every `ok` in its grid is `t`; the numbers to read are in the grid's *info* rows (the
+  editor may not show NOTICEs): a10 "existing usernames breaking the 2.0 rules", a20 "Starter Decks
+  created by the database", b10 "players renamed by the release clean-up", b20 "equipped card backs put
+  back…", "profiles / challenge rows with negative values set to 0…", "reconcile rows…". A row with
+  `f` → stop, send the grid (the file itself is committed; running it again is safe).
+* Errors: "lock timeout" → nothing changed, run the same file again a minute later (each file waits at
+  most 5 s for a table, 60 s per statement; measured ≤ 2 s per file on a 158-profile copy). "current
+  transaction is aborted" → run `ROLLBACK;` alone, then the file again. "b20 NOT applied (nothing was
+  changed): …" → send the message. The editor's "destructive operation" dialog → "Run this query".
+* Preview A (read-only, before b10): who will be renamed and to what. Preview B (read-only, before
+  b20): gold and completed challenges written through the 1.x holes — they survive b20; the owner
+  decides on a correction (`admin_adjust_gold`, template in the run-book).
 * **Capability probe** (contract with the game server, `meta/capabilities.js`): the 2.0 server detects a
   2.0 database by calling `record_match_result` with `p_game_id = ''` and `p_mode = 'capability-probe'`;
   the function answers `invalid_argument` before it reads or locks any table and writes nothing — also
-  while b20 or a game session holds the tables (tested in stage 3, 5 and 7 of the harness). Any change to
+  while b20 or a game session holds the tables (tested in stages 3, 5 and 7 of the harness). Any change to
   the validation order of `record_match_result` must keep this.
-* **b20 stops with "b20 NOT applied (nothing was changed): …"**: its own checks failed before COMMIT;
-  the message lists them. Nothing changed; send the message to the developers.
-* Any other error: nothing changed; send the message to the developers.
 
 **Between phase A (a10…a70) and phase B (b10, b20, b30) the old 1.x holes stay open** — known and
 accepted by the owner, the lock-down ships with the 2.0 release: a signed-in player can still write
@@ -92,26 +101,17 @@ their own `profiles` row directly (e.g. `rank = 999999` → leaderboard position
 including markup), `player_currency`, `player_cards`, decks and challenge rows, exactly as with 1.x
 today. The phase-0 hotfix (account deletion, other players' gold and heroes) stays in force. The new
 2.0 paths that could turn such writes into something new (store, card-back purchase/equip, challenge
-claims) stay closed until b20. After b20 every such direct write answers "permission denied"
-(tested: `55_review_attacks_after_release.sql`). Apply b10 + b20 together with the 2.0 deploy, not
-later.
+claims) stay closed until b20. Impossible values written that way (negative rank/stats/progress) are
+set to 0 by b20, and `record_match_result` copes with −2³¹…2³¹−1 in every column it computes with
+(tested). After b20 every such direct write answers "permission denied" (tested:
+`55_review_attacks_after_release.sql`). Apply b10 + b20 together with the 2.0 deploy, not later.
 
-| Step | File | After it, check |
-|---|---|---|
-| 0 | phase 0 hotfix (done 2026-12-19), then `00b_verify_live_structure.sql` (read-only) | all rows `t` |
-| 1 | a10 foundation | grid all `t`; NOTICE "opening balance" count; every profile has a wallet |
-| 2 | a20 starter deck | grid all `t`; NOTICE `created_starter=…`; rows marked *(info)* may show other numbers |
-| 3 | a30 card backs | grid all `t` (buy/equip still closed: expected) |
-| 4 | a40 accounts and legal | grid all `t`; the auth-trigger row is *info* (if NOT installed, `ensure_my_profile` does the work) |
-| 5 | a50 player RPCs | grid all `t` (four functions "opens at b20") |
-| 6 | a60 match results | grid all `t` |
-| 7 | a70 leaderboard (meta engineer) | its grid all `t` |
-| — | deploy the 2.0 server + 2.0 client | |
-| 8 | b10 usernames | grid all `t`; NOTICE "N username(s) renamed" (list in `username_changes`) |
-| 9 | b20 lock-down — **right after b10** | grid all `t`; NOTICE counts (card backs put back to the default, reconcile rows) |
-| 10 | b30 targeting rebalance (meta engineer) | its grid all `t`; then regenerate `game/ai/cardSnapshot.json` |
-
-Running a file a second time is safe (every file was applied twice in the tests).
+Rollbacks (commented block at the end of each file, reverse order) leave harmless data behind: the
+a10 wallet for a profile without one, a20 deck activations and starter-card top-ups, b10's new names,
+b20's reset card backs / zeroed negative values / reconcile rows. The a40 block keeps the trigger on
+`auth.users` (only its owner, Supabase's auth service, may drop it; postgres gets "must be owner of
+relation users") and turns `handle_new_user` into a no-op instead. The b20 block reopens the 1.x
+grants but keeps the three 2.0 sequences closed. Both blocks are run as `postgres` in harness stage 7.
 
 What each file contains:
 
@@ -124,7 +124,7 @@ What each file contains:
 | a50 | `card_packs.card_count`, `card_packs.guaranteed_rarity` (+ CHECKs incl. `rarity_distribution` via `_pack_distribution_ok`), `_pack_cards`; RPCs `get_my_challenges`, `accept_challenge`, `save_deck`, `delete_deck`, `set_active_deck`, `set_hero`; `buy_pack`, `claim_challenge` (EXECUTE granted by b20); `_reset_expired_challenges` |
 | a60 | `game_rules` (`CHECK game_rules_value_shape` via `_game_rule_ok`), `match_results` (+ hero per player); `game_history.winner_id` nullable + `game_id`, `end_reason`, `turns`, `excluded_reason`; `_rule`, `_add_capped`, `_reset_win_streak`, `_apply_challenge_progress`; service functions `record_match_result`, `get_match_loadout`, `admin_adjust_gold`, `grant_card_back`; client RPC `get_my_match_history` |
 | b10 | renames rule-breaking and case-duplicate usernames (oldest keeps the name; logged as `policy_cleanup`), `CHECK (username_problem(username) IS NULL)`, unique index on `lower(username)`, drops duplicate `unique_username` / `idx_profiles_username` |
-| b20 | drops every policy on the 11 1.x tables (and any non-SELECT policy anywhere) and creates read-only ones; from the catalogue: every table/view/column loses client writes, SELECT only where listed; every function loses EXECUTE for PUBLIC, anon/authenticated keep it only on the client lists (or `[client:…]` marker, §6); drops the broken overload `purchase_card_pack(uuid, integer)`; grants `buy_pack`, `claim_challenge`, `buy_card_back`, `equip_card_back`; resets equipped backs the player does not own; closes postgres' default privileges; ledger reconcile; asserts the result before COMMIT |
+| b20 | drops every policy on the 11 1.x tables (and any non-SELECT policy anywhere) and creates read-only ones; from the catalogue: every table/view/column loses client writes, SELECT only where listed; every function loses EXECUTE for PUBLIC, anon/authenticated keep it only on the client lists (or `[client:…]` marker, §6); drops the broken overload `purchase_card_pack(uuid, integer)`; grants `buy_pack`, `claim_challenge`, `buy_card_back`, `equip_card_back`; resets equipped backs the player does not own; sets negative rank / wins / losses / draws / games / challenge progress (only possible through the 1.x holes) to 0; closes postgres' default privileges; ledger reconcile; asserts the result before COMMIT |
 
 Every new table is created with RLS on and `REVOKE ALL … FROM PUBLIC, anon, authenticated` (production's
 default privileges would otherwise give anon full rights); every new function revokes `EXECUTE` from
@@ -362,7 +362,8 @@ Policy change is a notice (`privacy_version_seen` in metadata, as `registration-
 ### 7.3 Direct reads that stay
 
 `cards`, `card_packs`, `challenges`, `heroes`, `card_backs`, `game_rules`, `legal_documents` (all);
-the `leaderboard` view (a70);
+the `leaderboard` view (a70; it shows `profiles.card_back_id` as stored — between a30 and b20 that can be a
+back the player wrote without owning it, b20 resets those to the default);
 `profiles` (leaderboard / public profile: `username, rank, wins, losses, draws, total_games, hero_id,
 card_back_id`); own `player_currency`, `player_cards` (with `card:cards(*)`), `decks` + `deck_cards`,
 `player_challenges`, `game_history` (with the two profile joins as today; `winner_id NULL` = draw; use
@@ -415,17 +416,41 @@ refuses malformed values (CHECK constraints).
   the owner asked for it and the client uses it for display. If the trigger on `auth.users` cannot be
   created (privilege on production unverified), a40 prints a WARNING and `ensure_my_profile` does the
   same work at first sign-in.
-* **Usernames**: `username_problem()` = rules (NULL = allowed): 3–20 chars, `^[A-Za-z0-9][A-Za-z0-9_-]*$`,
-  reserved: admin, administrator, mod, moderator, mysteria, system, support, operator, staff, server,
-  official, root, null, undefined, deleted, unknown, ai, bot, computer, the AI personas (ignis, maren,
-  sister_maren, nyx, nyx_the_seer, borin, borin_stonewall, ragna, ragna_ironfist, eira, eira_frost) —
-  compared after removing digits, `_` and `-` (so `Admin1`, `Mod_2`, `Nyx-the-Seer` are reserved,
-  `Badminton`, `Nyxie` are not) — prefixes `admin-/_`, `moderator-/_`, `mysteria-/_`, and `ai-`/`-ai`
-  affixes. Uniqueness ignoring case.
-  b10 renames existing violators (local fixture: `John Doe→John_Doe`, `Tomáš→Tomas`, `ab→ab_####`,
-  `admin→player`, `X<b>y</b>→Xbyb`, newer `Merlin→Merlin_####` (older `merlin` keeps it),
-  `Ignis→player_####`, `Admin1→player_####`, 33-char name → first 20). The DB then refuses violations
-  (CHECK + unique index).
+* **Usernames**: `username_problem(name)` returns NULL (allowed) or the first failing rule, in this
+  order (the 2.0 client validator mirrors it exactly):
+  1. `required` — NULL or empty;
+  2. `too_short` / `too_long` — fewer than 3 / more than 20 characters;
+  3. `invalid_characters` — not `^[A-Za-z0-9][A-Za-z0-9_-]*$` (ASCII letters and digits, `_`, `-`; first
+     character a letter or digit);
+  4. `reserved` — (a) the **whole** name, lower-cased with every digit, `_` and `-` removed, is one of:
+     admin, administrator, mod, moderator, mysteria, system, support, operator, staff, server, official,
+     root, null, undefined, deleted, unknown, ai, bot, computer, ignis, maren, sistermaren, nyx,
+     nyxtheseer, borin, borinstonewall, ragna, ragnaironfist, eira, eirafrost (staff/system look-alikes
+     and the AI opponents of `game/ai/personalities.js`); or (b) the name with its digits removed,
+     lower-cased, **starts with** `admin`, `administrator`, `moderator`, `mysteria` or `official`
+     followed by `_` or `-`.
+  A short word inside a longer name never counts (changed 2026-12-19 after the re-check: the former
+  `ai-…` / `…-ai` affix rule renamed real names such as `Ai-Lin`). Test cases (harness stage 3):
+  reserved — `admin`, `Admin1`, `Moderator1`, `Mod_2`, `Mysteria1`, `A_I`, `AI1`, `Bot99`, `Nyx-the-Seer`,
+  `Sister_Maren`, `Ragna_Ironfist`, `_moderator_`, `Admin_Bob`, `Admin1-Bob`, `Mysteria_Team`,
+  `Official-News`, `administrator_x`; allowed — `Badminton`, `Nyxie`, `Robot_Wars`, `12345`, `Ai-Lin`,
+  `cool-ai`, `AI_Player`, `Kaiser`, `Bob_Admin`, `Supporter`, `Modest`, `Botanist`. Uniqueness ignoring
+  case is checked separately.
+  b10 renames existing violators with `_sanitize_username`: Latin letters lose their accents
+  (Czech, Slovak, Polish, Hungarian, Romanian, Turkish, Nordic, German, French, Spanish, Portuguese:
+  `Łukasz→Lukasz`, `Ørjan→Orjan`, `Straße→Strasse`, `Æsir→AEsir`, `Þór→Thor`, `Ștefan Țepeș→Stefan_Tepes`,
+  `İstanbul→Istanbul`), spaces and dots become `_`, everything else disappears, no `_`/`-` at either
+  end, cut to 20; a name that is then too short or taken gets `_NNNN`, one with nothing left (Cyrillic,
+  CJK, emoji only) or reserved becomes `player_NNNN` (local fixture: `John Doe→John_Doe`,
+  `Tomáš→Tomas`, `ab→ab_####`, `admin→player`, `X<b>y</b>→Xbyb`, newer `Merlin→Merlin_####` (older
+  `merlin` keeps it), `Ignis→player_####`, `Admin1→player_####`, 33-char name → first 20). The DB then
+  refuses violations (CHECK + unique index). Any later change of `username_problem` must come with a
+  rename pass (the CHECK would otherwise refuse profile updates of now-invalid names).
+* **Deck names** (`save_deck`): 1–40 characters after trimming spaces, none from the explicit
+  invisible/control class the 2.0 client also refuses (Unicode Cc, Cf, Zl, Zp:
+  `[\u0000-\u001F\u007F-\u009F\u00AD\u0600-\u0605\u061C\u06DD\u070F\u08E2\u180E\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]`,
+  locale-independent, unlike `[[:cntrl:]]`); everything else, including accents, other scripts and
+  emoji, is allowed → `deck_name_invalid`.
   The HTML-in-username XSS vector disappears with b10 (no `<`, `>`, `&`, quotes possible); the server must
   still escape (section 11).
   **Markup in usernames, step by step** (security review 2026-12-19): from a10 every name set through a
@@ -504,7 +529,10 @@ without difficulty), `self_match`, `unknown_player`. These are **final**: the se
 (nor any other database error such as `22003`); it logs and drops the result. Retry only transport
 errors (network, timeout, 5xx). A repeated call with the same `p_game_id` returns the stored summary with
 `"duplicate": true` and changes nothing. A player without a wallet gets one, and gold, rank and counters
-are capped at the integer limit, so one player's data can never lose the match for both. The server's
+are capped at the integer limit and `rankDelta` is computed in bigint (it can be 2³¹ for a rank of −2³¹
+written through the 1.x hole), so one player's data can never lose the match for both — tested with
+−2³¹ and 2³¹−1 in rank, total, wins, losses and challenge progress, 2³¹−1 in draws and gold (both have
+`CHECK >= 0` since a10), in wins, losses, draws and AI games, before and after b20. The server's
 capability probe (`p_game_id = ''`, `p_mode = 'capability-probe'`) gets `invalid_argument` and writes
 nothing (tested).
 

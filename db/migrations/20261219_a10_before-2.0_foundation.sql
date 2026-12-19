@@ -310,17 +310,20 @@ AS $fn$
         WHEN char_length(p_username) < 3 THEN 'too_short'
         WHEN char_length(p_username) > 20 THEN 'too_long'
         WHEN p_username !~ '^[A-Za-z0-9][A-Za-z0-9_-]*$' THEN 'invalid_characters'
-        -- staff/system look-alikes and the AI opponents' names (game/ai/personalities.js),
-        -- compared after removing digits, "_" and "-": Admin1, Mod_2, Nyx-the-Seer and
-        -- Sister_Maren are reserved, Badminton or Nyxie are not.
+        -- (1) the WHOLE name, lower case without digits, "_" and "-", is a staff/system
+        --     word or an AI opponent's name (game/ai/personalities.js): Admin1, Mod_2,
+        --     A_I, Nyx-the-Seer, Sister_Maren are reserved; Badminton, Nyxie, Ai-Lin,
+        --     Robot_Wars are not (a short word inside a longer name never counts).
         WHEN lower(regexp_replace(p_username, '[0-9_-]', '', 'g')) = ANY (ARRAY[
                  'admin', 'administrator', 'mod', 'moderator', 'mysteria', 'system', 'support',
                  'operator', 'staff', 'server', 'official', 'root', 'null', 'undefined', 'deleted',
                  'unknown', 'ai', 'bot', 'computer', 'ignis', 'maren', 'sistermaren', 'nyx',
                  'nyxtheseer', 'borin', 'borinstonewall', 'ragna', 'ragnaironfist', 'eira', 'eirafrost'])
             THEN 'reserved'
-        WHEN lower(p_username) ~ '^(admin|moderator|mysteria)[_-]' THEN 'reserved'
-        WHEN lower(p_username) ~ '(^ai[_-])|([_-]ai$)' THEN 'reserved'
+        -- (2) the first part (before the first "_" or "-", digits ignored) is one of the
+        --     staff words: Admin_Bob, Admin1-Bob, Mysteria_Team, Official-News.
+        WHEN lower(regexp_replace(p_username, '[0-9]', '', 'g'))
+             ~ '^(admin|administrator|moderator|mysteria|official)[_-]' THEN 'reserved'
         ELSE NULL
     END
 $fn$;
@@ -328,9 +331,12 @@ COMMENT ON FUNCTION public.username_problem(text) IS
     'Mysteria 2.0 username rules: NULL = allowed, else required|too_short|too_long|'
     'invalid_characters|reserved. Uniqueness (ignoring case) is checked separately.';
 
--- Turns any text into something close that follows the character rules
--- (Czech/Slovak/German letters lose their accents, spaces and dots become "_",
--- everything else disappears). May still be too short or reserved.
+-- Turns any text into something close that follows the character rules:
+-- Latin letters lose their accents (Czech, Slovak, Polish, Hungarian, Romanian,
+-- Turkish, Nordic, German, French, Spanish, Portuguese...: Łukasz -> Lukasz,
+-- Ørjan -> Orjan, Straße -> Strasse, Æsir -> AEsir), spaces and dots become "_",
+-- everything else disappears, no "_"/"-" at either end. May still be too short
+-- or reserved (the caller adds a suffix or falls back to "player").
 CREATE OR REPLACE FUNCTION public._sanitize_username(p_raw text)
 RETURNS text
 LANGUAGE sql
@@ -338,17 +344,19 @@ IMMUTABLE
 PARALLEL SAFE
 SET search_path = ''
 AS $fn$
-    SELECT left(
-             regexp_replace(
+    SELECT regexp_replace(
+             left(
                regexp_replace(
                  regexp_replace(
-                   translate(COALESCE(p_raw, ''),
-                             'áäčďéěëíĺľňóôöŕřšťúůüýžÁÄČĎÉĚËÍĹĽŇÓÔÖŔŘŠŤÚŮÜÝŽß .',
-                             'aacdeeeillnooorrstuuuyzAACDEEEILLNOOORRSTUUUYZs__'),
-                   '[^A-Za-z0-9_-]', '', 'g'),
-                 '^[_-]+', ''),
-               '[_-]{2,}', '_', 'g'),
-             20)
+                   regexp_replace(
+                     translate(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(COALESCE(p_raw, ''), 'ß', 'ss'), 'ẞ', 'SS'), 'æ', 'ae'), 'Æ', 'AE'), 'œ', 'oe'), 'Œ', 'OE'), 'þ', 'th'), 'Þ', 'Th'), 'ĳ', 'ij'), 'Ĳ', 'IJ'), 'ŋ', 'ng'), 'Ŋ', 'Ng'), 'ŉ', 'n'),
+                               'ÀÁÂÃÄÅÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝàáâãäåçèéêëìíîïðñòóôõöøùúûüýÿĀāĂăĄąĆćĈĉĊċČčĎďĐđĒēĔĕĖėĘęĚěĜĝĞğĠġĢģĤĥĦħĨĩĪīĬĭĮįİıĴĵĶķĸĹĺĻļĽľĿŀŁłŃńŅņŇňŌōŎŏŐőŔŕŖŗŘřŚśŜŝŞşŠšŢţŤťŦŧŨũŪūŬŭŮůŰűŲųŴŵŶŷŸŹźŻżŽžſȘșȚț .',
+                               'AAAAAACEEEEIIIIDNOOOOOOUUUUYaaaaaaceeeeiiiidnoooooouuuuyyAaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiJjKkkLlLlLlLlLlNnNnNnOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzsSsTt__'),
+                     '[^A-Za-z0-9_-]', '', 'g'),
+                   '^[_-]+', ''),
+                 '[_-]{2,}', '_', 'g'),
+               20),
+             '[_-]+$', '')
 $fn$;
 
 -- Picks the username for a new profile: the requested one if it follows the rules
@@ -478,7 +486,8 @@ SELECT 'username rules sample',
        public.username_problem('Merlin') IS NULL AND public.username_problem('ab') = 'too_short'
        AND public.username_problem('<b>x</b>') = 'invalid_characters'
        AND public.username_problem('Ignis') = 'reserved' AND public.username_problem('Admin1') = 'reserved'
-       AND public.username_problem('Badminton') IS NULL, NULL
+       AND public.username_problem('Badminton') IS NULL AND public.username_problem('Ai-Lin') IS NULL
+       AND public._sanitize_username('Łukasz Øster-Straße') = 'Lukasz_Oster-Strasse', NULL
 UNION ALL
 SELECT 'existing usernames breaking the 2.0 rules (renamed by b10 at release; info only)',
        true,

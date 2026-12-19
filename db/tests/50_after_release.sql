@@ -210,3 +210,66 @@ BEGIN
 END
 $$;
 RESET ROLE;
+
+-- =============================================================================
+-- F. Impossible values (re-check N1): b20 set the negative ones written through
+--    the 1.x hole to 0; and record_match_result copes with -2^31 / 2^31-1 in every
+--    column it computes with (rank, total_games, wins, losses, draws, challenge
+--    progress, gold), for both players, in wins, losses, draws and AI games.
+-- =============================================================================
+SELECT test.check('b20: negative stats and progress written before the release are 0, positive extremes kept',
+       test.record('Minnie') = '25/0/0/0/0'
+       AND NOT EXISTS (SELECT 1 FROM public.player_challenges WHERE player_id = test.u('Minnie') AND progress < 0)
+       AND test.record('Maxine') = '2147483622/2147483647/2147483647/2147483647/2147483647',
+       test.record('Minnie') || ' | ' || test.record('Maxine'));
+SELECT test.age_matches('Minnie');
+UPDATE public.profiles SET rank = -2147483648, wins = -2147483648, losses = -2147483648,
+                           draws = 0, total_games = -2147483648 WHERE id = test.u('Minnie');   -- (draws: CHECK >= 0 since a10)
+UPDATE public.player_challenges SET progress = -2147483648, completed = false WHERE player_id = test.u('Minnie');
+UPDATE public.player_currency SET gold_amount = 2147483640 WHERE player_id = test.u('Minnie');
+UPDATE public.profiles SET rank = 2147483647, wins = 2147483647, losses = 2147483647,
+                           draws = 2147483647, total_games = 2147483647 WHERE id = test.u('Maxine');
+UPDATE public.player_challenges SET progress = 2147483647, completed = false WHERE player_id = test.u('Maxine');
+UPDATE public.player_currency SET gold_amount = 2147483647 WHERE player_id = test.u('Maxine');
+SET ROLE service_role;
+SELECT test.put('xp1', test.match('x-post-1', 'pvp', 'Maxine', 'Minnie', 'player1'));
+SELECT test.put('xp1_rec', to_jsonb(test.record('Minnie') || ' | ' || test.record('Maxine')));
+SELECT test.put('xp2', test.match('x-post-2', 'pvp', 'Minnie', 'Maxine', 'player1'));
+SELECT test.put('xp3', test.match('x-post-3', 'pvp', 'Minnie', 'Maxine', 'draw'));
+SELECT test.put('xp4', test.match('x-post-4', 'ai', 'Minnie', NULL, 'player1', 'heroDefeated', 10, 'easy'));
+SELECT test.put('xp5', test.match('x-post-5', 'ai', 'Maxine', NULL, 'player1', 'heroDefeated', 10, 'hard'));
+SELECT test.put('xp6', test.match('x-post-6', 'ai', 'Minnie', NULL, 'player2', 'heroDefeated', 10, 'hard'));
+RESET ROLE;
+SELECT test.check('extremes after b20: all 6 games (win, loss, draw, AI) recorded; the 3 PvP ones also in the history',
+       (SELECT count(*) FROM public.match_results WHERE game_id LIKE 'x-post-%') = 6
+       AND (SELECT count(*) FROM public.game_history WHERE game_id LIKE 'x-post-%') = 3);
+SELECT test.check('extremes after b20: loss at rank -2^31 -> rank 0, rankDelta 2^31; win at rank 2^31-1 stays there, gold capped',
+       test.side(test.get('xp1'), 'player2') = '-/true/true/2147483648/0'
+       AND test.side(test.get('xp1'), 'player1') = '-/true/true/0/0'
+       AND test.get('xp1_rec') #>> '{}' = '0/-2147483647/-2147483648/-2147483647/0 | 2147483647/2147483647/2147483647/2147483647/2147483647',
+       test.side(test.get('xp1'), 'player1') || ' | ' || test.side(test.get('xp1'), 'player2') || ' | ' || (test.get('xp1_rec') #>> '{}'));
+SELECT test.check('extremes after b20: win from 0 (+25), loss from 2^31-1 (-25), draw; wallet capped at 2^31-1',
+       test.side(test.get('xp2'), 'player1') = '-/true/true/25/7' AND test.side(test.get('xp2'), 'player2') = '-/true/true/-25/0'
+       AND test.side(test.get('xp3'), 'player1') = '-/true/true/0/0' AND test.side(test.get('xp3'), 'player2') = '-/true/true/0/0'
+       AND test.gold('Minnie') = 2147483647 AND test.gold('Maxine') = 2147483647
+       AND test.record('Minnie') = '25/-2147483645/-2147483647/-2147483647/1'
+       AND test.record('Maxine') = '2147483622/2147483647/2147483647/2147483647/2147483647',
+       test.side(test.get('xp2'), 'player1') || ' | ' || test.side(test.get('xp2'), 'player2') || ' | '
+       || test.side(test.get('xp3'), 'player1') || ' | ' || test.record('Minnie') || ' | ' || test.record('Maxine'));
+SELECT test.check('extremes after b20: challenge progress at -2^31 moves up, at 2^31-1 completes, never errors',
+       NOT EXISTS (SELECT 1 FROM public.player_challenges pc JOIN public.challenges c ON c.id = pc.challenge_id
+                    WHERE pc.player_id = test.u('Minnie') AND c.condition_type IN ('games_played', 'games_won')
+                      AND pc.progress = -2147483648)
+       AND NOT EXISTS (SELECT 1 FROM public.player_challenges pc JOIN public.challenges c ON c.id = pc.challenge_id
+                        WHERE pc.player_id = test.u('Maxine') AND c.condition_type IN ('games_played', 'games_won')
+                          AND NOT pc.completed)
+       AND jsonb_array_length(test.get('xp5') #> '{player1,completedChallenges}') >= 0,
+       (SELECT string_agg(c.condition_type || '=' || pc.progress, ', ') FROM public.player_challenges pc
+          JOIN public.challenges c ON c.id = pc.challenge_id WHERE pc.player_id = test.u('Minnie')));
+SELECT test.login('Minnie');
+SET ROLE authenticated;
+SELECT test.check('extremes after b20: the match history shows rankDelta 2^31 for that loss',
+       (SELECT (g ->> 'rankDelta')::bigint FROM jsonb_array_elements(public.get_my_match_history(1, 50) -> 'games') g
+         WHERE g ->> 'gameId' = 'x-post-1') = 2147483648);
+RESET ROLE;
+SELECT test.logout();

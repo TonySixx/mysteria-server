@@ -193,6 +193,29 @@ SELECT test.check('reserved words also with digits, "_" or "-" added; ordinary w
        AND public.username_problem('Bot99') = 'reserved' AND public.username_problem('_moderator_') IS NOT NULL
        AND public.username_problem('Badminton') IS NULL AND public.username_problem('Nyxie') IS NULL
        AND public.username_problem('Robot_Wars') IS NULL AND public.username_problem('12345') IS NULL);
+SELECT test.check('reserved: whole name, or a staff word as the first part; a short word inside a longer name is fine',
+       public.username_problem('A_I') = 'reserved' AND public.username_problem('AI1') = 'reserved'
+       AND public.username_problem('Admin_Bob') = 'reserved' AND public.username_problem('Admin1-Bob') = 'reserved'
+       AND public.username_problem('Mysteria_Team') = 'reserved' AND public.username_problem('Official-News') = 'reserved'
+       AND public.username_problem('administrator_x') = 'reserved'
+       AND public.username_problem('Ai-Lin') IS NULL AND public.username_problem('cool-ai') IS NULL
+       AND public.username_problem('AI_Player') IS NULL AND public.username_problem('Kaiser') IS NULL
+       AND public.username_problem('Bob_Admin') IS NULL AND public.username_problem('Supporter') IS NULL
+       AND public.username_problem('Modest') IS NULL AND public.username_problem('Botanist') IS NULL);
+RESET ROLE;
+SELECT test.check('clean-up keeps Latin letters (Polish, Nordic, German, French, Hungarian, Romanian, Turkish, Spanish)',
+       public._sanitize_username('Łukasz') = 'Lukasz' AND public._sanitize_username('Ørjan') = 'Orjan'
+       AND public._sanitize_username('Straße') = 'Strasse' AND public._sanitize_username('Æsir') = 'AEsir'
+       AND public._sanitize_username('Œuvre') = 'OEuvre' AND public._sanitize_username('Þór') = 'Thor'
+       AND public._sanitize_username('Đorđe') = 'Dorde' AND public._sanitize_username('Iğdır') = 'Igdir'
+       AND public._sanitize_username('Ștefan Țepeș') = 'Stefan_Tepes' AND public._sanitize_username('Şahin') = 'Sahin'
+       AND public._sanitize_username('Erdős Pál') = 'Erdos_Pal' AND public._sanitize_username('Zoë Façade') = 'Zoe_Facade'
+       AND public._sanitize_username('João Peña') = 'Joao_Pena' AND public._sanitize_username('Åsa Ågren') = 'Asa_Agren'
+       AND public._sanitize_username('Żółć Gęślą') = 'Zolc_Gesla' AND public._sanitize_username('İstanbul') = 'Istanbul'
+       AND public._sanitize_username('Tomáš Müller') = 'Tomas_Muller'
+       AND public._sanitize_username('  Spaced  Out  ') = 'Spaced_Out' AND public._sanitize_username('-x-') = 'x'
+       AND public._sanitize_username('X<b>y</b>') = 'Xbyb' AND public._sanitize_username('Иван') = '',
+       public._sanitize_username('Łukasz') || ' ' || public._sanitize_username('  Spaced  Out  ') || ' ' || public._sanitize_username('Ştefan Ţepeş'));
 RESET ROLE;
 SELECT test.login('Trin');
 SET ROLE authenticated;
@@ -218,6 +241,8 @@ SELECT test.check('before b20 a player can call get_my_card_backs (read-only)',
        (public.get_my_card_backs() ->> 'equippedId')::int = 1);
 RESET ROLE;
 SELECT test.login('Neo');          -- superuser with Neo's login = the function as b20 opens it
+-- fixed seed: packs can drop a card back by chance; section I expects Neo to own only the default
+SELECT setseed(0.2026);
 SELECT test.put('pack1', public.buy_pack(1));
 SELECT test.check('buy_pack: 3 cards, gold 500 -> 400, card JSON keys as 1.x plus isNew/owned',
        jsonb_array_length(test.get('pack1') -> 'cards') = 3
@@ -392,6 +417,13 @@ SELECT test.raises('save_deck: more than 100 entries -> invalid_cards',
           (SELECT jsonb_agg(jsonb_build_object('cardId', 1, 'quantity', 0)) FROM generate_series(1, 101))), 'invalid_cards');
 SELECT test.raises('save_deck: empty name', $$SELECT public.save_deck(NULL, '  ', '[]')$$, 'deck_name_invalid');
 SELECT test.raises('save_deck: 41-character name', format($$SELECT public.save_deck(NULL, %L, '[]')$$, repeat('n', 41)), 'deck_name_invalid');
+SELECT test.check('save_deck: invisible / control characters refused (tab, line break, soft hyphen, zero-width, RTL override, BOM, C1)',
+       (SELECT bool_and(test.raises('save_deck: name with U+' || to_hex(cp),
+                                    format($$SELECT public.save_deck(NULL, %L, '[]')$$, 'Deck' || chr(cp) || 'x'),
+                                    'deck_name_invalid'))
+          FROM unnest(ARRAY[9, 10, 13, 127, 133, 173, 1564, 6158, 8203, 8206, 8232, 8238, 8288, 8294, 65279, 65529]) cp));
+SELECT test.raises('save_deck: letters with accents, other scripts and emoji pass the name check (stops later at the cards)',
+   $$SELECT public.save_deck(NULL, 'Žluťoučký kůň 🐉 Дракон', '"x"')$$, 'invalid_cards');
 SELECT test.raises('save_deck: someone else''s deck -> deck_not_found',
    format($$SELECT public.save_deck(%L::uuid, 'mine now', %L::jsonb)$$,
           test.get('alice_deck') #>> '{}', test.get('deck15')), 'deck_not_found');
