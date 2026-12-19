@@ -9,7 +9,7 @@
 --   works only for the signed-in player (the player is always taken from the
 --   login, never from a parameter), checks everything on the server and changes
 --   gold atomically:
---     buy_pack(pack)                     pay + 3 cards + rare card back drop
+--     buy_pack(pack)                     pay + the pack's cards + rare card back drop
 --     get_my_challenges()                my accepted challenges (applies resets)
 --     accept_challenge(challenge)
 --     claim_challenge(challenge)         pays the reward exactly once
@@ -23,17 +23,167 @@
 --   NOT changed here; the old client keeps using them until the 2.0 release,
 --   when migration b20 switches them off.
 --
+--   Pack contents become data (the store shows them from the database):
+--   card_packs gets card_count (cards per pack, 3) and guaranteed_rarity (the
+--   first card's rarity; set once from today's rule: "Basic Pack" -> rare, every
+--   other pack -> epic). Together with rarity_distribution (weights of the other
+--   cards) they decide what buy_pack gives. The database refuses malformed values.
+--   With these values buy_pack draws exactly what the old generate_pack_cards
+--   draws (proven card for card with the same random seed in the tests); the old
+--   function itself is not changed. Changing a pack:
+--     UPDATE card_packs SET card_count = 4, guaranteed_rarity = 'epic',
+--            rarity_distribution = '{"common": 50, "uncommon": 30, "rare": 12, "epic": 6, "legendary": 2}'
+--      WHERE id = 1;
+--
+--   Who may call what, and from when:
+--     now (after this file)    get_my_challenges, accept_challenge, save_deck,
+--                              delete_deck, set_active_deck, set_hero
+--                              (they give nothing the 1.x write permissions do not
+--                              already give, and they check more)
+--     at the release (b20)     buy_pack, claim_challenge
+--                              (until b20 a player can still write their own gold
+--                              and challenge progress directly; combined with these
+--                              two functions that would earn card backs, which
+--                              are meant to be earned and survive the release)
+--
 -- WHAT THE OLD CLIENT / 1.x SERVER NOTICE
---   Nothing.
+--   Nothing (card_packs rows carry two more columns; the old purchase ignores them).
+--
+-- IF SOMETHING FAILS
+--   One transaction: an error changes nothing. If it stops with "canceling
+--   statement due to lock timeout", nothing changed - run it again a minute later.
 -- =============================================================================
 
 BEGIN;
+SET LOCAL lock_timeout = '5s';        -- never queue behind a busy table for long
+SET LOCAL statement_timeout = '60s';
+
+-- -----------------------------------------------------------------------------
+-- Pack contents as data: card_packs.card_count, card_packs.guaranteed_rarity
+-- -----------------------------------------------------------------------------
+-- rarity_distribution must be an object {rarity: weight >= 0}, rarities from the
+-- cards table's set, at least one weight > 0.
+CREATE OR REPLACE FUNCTION public._pack_distribution_ok(p_dist jsonb)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+SET search_path = ''
+AS $fn$
+    SELECT CASE
+        WHEN p_dist IS NULL OR jsonb_typeof(p_dist) <> 'object' THEN false
+        ELSE NOT EXISTS (
+                 SELECT 1 FROM jsonb_each(p_dist) e
+                 WHERE e.key NOT IN ('common', 'uncommon', 'rare', 'epic', 'legendary')
+                    OR CASE WHEN jsonb_typeof(e.value) = 'number' THEN (e.value)::numeric < 0 ELSE true END)
+             AND COALESCE((SELECT sum(CASE WHEN jsonb_typeof(e.value) = 'number' THEN (e.value)::numeric END)
+                           FROM jsonb_each(p_dist) e), 0) > 0
+    END
+$fn$;
+REVOKE ALL ON FUNCTION public._pack_distribution_ok(jsonb) FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public._pack_distribution_ok(jsonb) TO service_role;   -- (CHECK constraints call it)
+
+ALTER TABLE public.card_packs ADD COLUMN IF NOT EXISTS card_count smallint NOT NULL DEFAULT 3;
+DO $cols$
+BEGIN
+    -- Added and seeded once; a later run keeps whatever the owner set (also NULL).
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = 'public' AND table_name = 'card_packs' AND column_name = 'guaranteed_rarity') THEN
+        ALTER TABLE public.card_packs ADD COLUMN guaranteed_rarity text;
+        -- exactly the 1.x rule of generate_pack_cards
+        UPDATE public.card_packs
+           SET guaranteed_rarity = CASE WHEN name = 'Basic Pack' THEN 'rare' ELSE 'epic' END;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'card_packs_card_count_range') THEN
+        ALTER TABLE public.card_packs ADD CONSTRAINT card_packs_card_count_range CHECK (card_count BETWEEN 1 AND 10);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'card_packs_guaranteed_rarity_valid') THEN
+        ALTER TABLE public.card_packs ADD CONSTRAINT card_packs_guaranteed_rarity_valid
+            CHECK (guaranteed_rarity IS NULL OR guaranteed_rarity IN ('common', 'uncommon', 'rare', 'epic', 'legendary'));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'card_packs_distribution_shape') THEN
+        ALTER TABLE public.card_packs ADD CONSTRAINT card_packs_distribution_shape
+            CHECK (public._pack_distribution_ok(rarity_distribution));
+    END IF;
+END
+$cols$;
+COMMENT ON COLUMN public.card_packs.card_count IS
+    'Cards per pack (1-10). Read by buy_pack (2.0); the 1.x purchase always gives 3.';
+COMMENT ON COLUMN public.card_packs.guaranteed_rarity IS
+    'Rarity of the first card (NULL = no guaranteed card); the other cards are drawn by '
+    'rarity_distribution weights. Read by buy_pack (2.0); the 1.x purchase decides by the pack name.';
+
+-- Internal: the card ids of one pack, in order. Same draws as the 1.x
+-- generate_pack_cards (same queries, same order of random() calls), but the count
+-- and the guarantee come from the row instead of the pack name. A slot whose rarity
+-- has no card stops the purchase (pack_unavailable) instead of giving fewer cards.
+CREATE OR REPLACE FUNCTION public._pack_cards(p_pack_id integer)
+RETURNS TABLE (card_id integer)
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+DECLARE
+    v_count      integer;
+    v_guaranteed text;
+    v_dist       jsonb;
+    v_rarities   text[] := ARRAY[]::text[];
+    v_weights    float8[] := ARRAY[]::float8[];
+    v_total      float8 := 0;
+    v_pick       float8;
+    v_cum        float8;
+    v_rarity     text;
+    v_w          record;
+BEGIN
+    SELECT cp.card_count, cp.guaranteed_rarity, cp.rarity_distribution
+      INTO v_count, v_guaranteed, v_dist
+      FROM public.card_packs cp WHERE cp.id = p_pack_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'unknown_pack' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF v_guaranteed IS NOT NULL THEN
+        RETURN QUERY SELECT c.id FROM public.cards c WHERE c.rarity = v_guaranteed ORDER BY random() LIMIT 1;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'pack_unavailable' USING ERRCODE = 'P0001',
+                DETAIL = format('no card of rarity %s', v_guaranteed);
+        END IF;
+        v_count := v_count - 1;
+    END IF;
+
+    FOR v_w IN SELECT e.key AS rarity, e.value::float8 AS weight FROM jsonb_each_text(v_dist) e LOOP
+        v_rarities := array_append(v_rarities, v_w.rarity);
+        v_weights := array_append(v_weights, v_w.weight);
+        v_total := v_total + v_w.weight;
+    END LOOP;
+
+    FOR i IN 1..v_count LOOP
+        v_pick := random() * v_total;
+        v_cum := 0;
+        v_rarity := NULL;
+        FOR j IN 1..array_length(v_rarities, 1) LOOP
+            v_cum := v_cum + v_weights[j];
+            IF v_pick <= v_cum THEN
+                v_rarity := v_rarities[j];
+                EXIT;
+            END IF;
+        END LOOP;
+        RETURN QUERY SELECT c.id FROM public.cards c WHERE c.rarity = v_rarity ORDER BY random() LIMIT 1;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'pack_unavailable' USING ERRCODE = 'P0001',
+                DETAIL = format('no card of rarity %s', COALESCE(v_rarity, '(none)'));
+        END IF;
+    END LOOP;
+END;
+$fn$;
+REVOKE ALL ON FUNCTION public._pack_cards(integer) FROM PUBLIC, anon, authenticated, service_role;
 
 -- -----------------------------------------------------------------------------
 -- buy_pack(p_pack_id) -> { packId, cards: [card + isNew], goldBalance, cardBack | null }
 --   card = { id, name, mana_cost, attack, health, effect, image, rarity, type,
 --            isNew (first copy), owned (copies now owned) }
---   Errors: not_signed_in, unknown_pack, not_enough_gold
+--   Errors: not_signed_in, unknown_pack, not_enough_gold, pack_unavailable (a
+--   rarity of the pack has no card; nothing is paid)
 -- -----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.buy_pack(p_pack_id integer)
 RETURNS jsonb
@@ -59,7 +209,7 @@ BEGIN
     v_balance := public._gold_change(v_uid, -v_price, 'pack_purchase', p_pack_id::text);
 
     FOR v_card IN
-        SELECT c.* FROM public.generate_pack_cards(p_pack_id, v_uid) g
+        SELECT c.* FROM public._pack_cards(p_pack_id) g
         JOIN public.cards c ON c.id = g.card_id
     LOOP
         INSERT INTO public.player_cards (player_id, card_id, quantity)
@@ -207,12 +357,15 @@ $fn$;
 -- Decks
 -- -----------------------------------------------------------------------------
 -- save_deck(p_deck_id | null, p_name, p_cards, p_make_active) -> { deckId, isActive }
---   p_cards = [ { "cardId": 7, "quantity": 2 }, ... ]  (duplicate cardIds are summed)
+--   p_cards = [ { "cardId": 7, "quantity": 2 }, ... ]  (duplicate cardIds are summed;
+--   whole numbers only - 2 and 2.0 are accepted, 1.5 or "2" are invalid_cards)
 --   A new deck becomes active if p_make_active or if the player has no active deck.
---   An active deck stays active when edited.
+--   An active deck stays active when edited. All or nothing: a refused save
+--   changes nothing.
 -- Errors: not_signed_in, deck_not_found, deck_name_invalid (1-40 characters),
---   invalid_cards (bad JSON), unknown_card, too_many_copies, legendary_limit,
---   deck_size (not exactly 30), card_not_owned, deck_limit (20 decks)
+--   invalid_cards (not an array of {cardId, quantity} whole numbers, max 100
+--   entries), unknown_card, too_many_copies, legendary_limit, deck_size (not
+--   exactly 30), card_not_owned, deck_limit (20 decks)
 CREATE OR REPLACE FUNCTION public.save_deck(p_deck_id uuid, p_name text, p_cards jsonb,
                                             p_make_active boolean DEFAULT false)
 RETURNS jsonb
@@ -232,24 +385,28 @@ BEGIN
     IF char_length(v_name) NOT BETWEEN 1 AND 40 OR v_name ~ '[[:cntrl:]]' THEN
         RAISE EXCEPTION 'deck_name_invalid' USING ERRCODE = 'P0001';
     END IF;
-    IF p_cards IS NULL OR jsonb_typeof(p_cards) <> 'array'
+    -- Shape check first; each CASE branch only casts what it has checked is a number.
+    IF p_cards IS NULL OR jsonb_typeof(p_cards) <> 'array' OR jsonb_array_length(p_cards) > 100
        OR EXISTS (SELECT 1 FROM jsonb_array_elements(p_cards) e
-                  WHERE jsonb_typeof(e) <> 'object'
-                     OR jsonb_typeof(e -> 'cardId') <> 'number'
-                     OR jsonb_typeof(e -> 'quantity') <> 'number'
-                     OR (e ->> 'cardId')::numeric <> trunc((e ->> 'cardId')::numeric)
-                     OR (e ->> 'quantity')::numeric <> trunc((e ->> 'quantity')::numeric)
-                     OR abs((e ->> 'cardId')::numeric) > 2147483647
-                     OR abs((e ->> 'quantity')::numeric) > 1000) THEN
+                  WHERE CASE WHEN jsonb_typeof(e) <> 'object' THEN true
+                             WHEN jsonb_typeof(e -> 'cardId') IS DISTINCT FROM 'number'
+                               OR jsonb_typeof(e -> 'quantity') IS DISTINCT FROM 'number' THEN true
+                             ELSE (e -> 'cardId')::numeric <> trunc((e -> 'cardId')::numeric)
+                               OR (e -> 'quantity')::numeric <> trunc((e -> 'quantity')::numeric)
+                               OR abs((e -> 'cardId')::numeric) > 2147483647
+                               OR abs((e -> 'quantity')::numeric) > 1000
+                        END) THEN
         RAISE EXCEPTION 'invalid_cards' USING ERRCODE = 'P0001';
     END IF;
 
     -- Serialise all deck changes of this player (concurrent saves / deck limit).
     PERFORM 1 FROM public.profiles p WHERE p.id = v_uid FOR NO KEY UPDATE;
 
+    -- (via numeric: a JSON 2.0 is the whole number 2)
     SELECT array_agg(x.card_id ORDER BY x.card_id), array_agg(x.quantity ORDER BY x.card_id)
       INTO v_ids, v_qty
-      FROM (SELECT (e ->> 'cardId')::integer AS card_id, sum((e ->> 'quantity')::integer)::integer AS quantity
+      FROM (SELECT (e -> 'cardId')::numeric::integer AS card_id,
+                   sum((e -> 'quantity')::numeric::integer)::integer AS quantity
             FROM jsonb_array_elements(p_cards) e GROUP BY 1) x;
 
     v_problem := CASE
@@ -378,14 +535,13 @@ REVOKE ALL ON FUNCTION public.save_deck(uuid, text, jsonb, boolean)     FROM PUB
 REVOKE ALL ON FUNCTION public.delete_deck(uuid)                         FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public.set_active_deck(uuid)                     FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public.set_hero(integer)                         FROM PUBLIC, anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.buy_pack(integer)                     TO authenticated;
 GRANT EXECUTE ON FUNCTION public.get_my_challenges()                   TO authenticated;
 GRANT EXECUTE ON FUNCTION public.accept_challenge(integer)             TO authenticated;
-GRANT EXECUTE ON FUNCTION public.claim_challenge(integer)              TO authenticated;
 GRANT EXECUTE ON FUNCTION public.save_deck(uuid, text, jsonb, boolean) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.delete_deck(uuid)                     TO authenticated;
 GRANT EXECUTE ON FUNCTION public.set_active_deck(uuid)                 TO authenticated;
 GRANT EXECUTE ON FUNCTION public.set_hero(integer)                     TO authenticated;
+-- buy_pack / claim_challenge: granted to players by b20 (2.0 release), not here.
 
 COMMIT;
 
@@ -393,19 +549,30 @@ COMMIT;
 -- =============================================================================
 -- VERIFICATION (read-only; runs automatically as the last statement)
 -- =============================================================================
-SELECT f.sig AS "check",
-       has_function_privilege('authenticated', f.sig, 'EXECUTE')
+-- Every row must show ok = true. "open now" = players may call it from now on;
+-- "opens at b20" = players may NOT call it yet (b20 grants it at the release).
+SELECT f.sig || ' (' || CASE WHEN f.open_now THEN 'open now' ELSE 'opens at b20' END || ')' AS "check",
+       has_function_privilege('authenticated', f.sig, 'EXECUTE') = f.open_now
        AND NOT has_function_privilege('anon', f.sig, 'EXECUTE')
        AND (SELECT p.prosecdef AND array_to_string(p.proconfig, ',') LIKE '%search_path=""%'
             FROM pg_proc p WHERE p.oid = f.sig::regprocedure) AS ok,
-       'authenticated only, SECURITY DEFINER, empty search_path' AS detail
-FROM (VALUES ('public.buy_pack(integer)'), ('public.get_my_challenges()'),
-             ('public.accept_challenge(integer)'), ('public.claim_challenge(integer)'),
-             ('public.save_deck(uuid,text,jsonb,boolean)'), ('public.delete_deck(uuid)'),
-             ('public.set_active_deck(uuid)'), ('public.set_hero(integer)'),
-             ('public.buy_card_back(integer)'), ('public.equip_card_back(integer)'),
-             ('public.get_my_card_backs()'), ('public.ensure_my_profile()'),
-             ('public.accept_terms(text,text,boolean)'), ('public.set_username(text)')) AS f(sig);
+       'SECURITY DEFINER, empty search_path, never anon' AS detail
+FROM (VALUES ('public.get_my_challenges()', true), ('public.accept_challenge(integer)', true),
+             ('public.save_deck(uuid,text,jsonb,boolean)', true), ('public.delete_deck(uuid)', true),
+             ('public.set_active_deck(uuid)', true), ('public.set_hero(integer)', true),
+             ('public.get_my_card_backs()', true), ('public.ensure_my_profile()', true),
+             ('public.accept_terms(text,text,boolean)', true), ('public.set_username(text)', true),
+             ('public.buy_pack(integer)', false), ('public.claim_challenge(integer)', false),
+             ('public.buy_card_back(integer)', false), ('public.equip_card_back(integer)', false)) AS f(sig, open_now)
+UNION ALL
+SELECT 'card_packs: every pack has card_count, guaranteed_rarity and rarity_distribution checked by the database',
+       (SELECT count(*) = 3 FROM pg_constraint
+         WHERE conname IN ('card_packs_card_count_range', 'card_packs_guaranteed_rarity_valid',
+                           'card_packs_distribution_shape') AND convalidated)
+       AND NOT has_function_privilege('authenticated', 'public._pack_cards(integer)', 'EXECUTE')
+       AND NOT has_function_privilege('anon', 'public._pack_cards(integer)', 'EXECUTE'),
+       (SELECT string_agg(name || ': ' || card_count || ' cards, first ' || COALESCE(guaranteed_rarity, 'not guaranteed'),
+                          '; ' ORDER BY id) FROM public.card_packs);
 
 
 -- =============================================================================
@@ -421,4 +588,11 @@ FROM (VALUES ('public.buy_pack(integer)'), ('public.get_my_challenges()'),
 -- DROP FUNCTION IF EXISTS public.get_my_challenges();
 -- DROP FUNCTION IF EXISTS public._reset_expired_challenges(uuid);
 -- DROP FUNCTION IF EXISTS public.buy_pack(integer);
+-- DROP FUNCTION IF EXISTS public._pack_cards(integer);
+-- ALTER TABLE public.card_packs DROP CONSTRAINT IF EXISTS card_packs_distribution_shape;
+-- ALTER TABLE public.card_packs DROP CONSTRAINT IF EXISTS card_packs_guaranteed_rarity_valid;
+-- ALTER TABLE public.card_packs DROP CONSTRAINT IF EXISTS card_packs_card_count_range;
+-- ALTER TABLE public.card_packs DROP COLUMN IF EXISTS guaranteed_rarity;
+-- ALTER TABLE public.card_packs DROP COLUMN IF EXISTS card_count;
+-- DROP FUNCTION IF EXISTS public._pack_distribution_ok(jsonb);
 -- COMMIT;

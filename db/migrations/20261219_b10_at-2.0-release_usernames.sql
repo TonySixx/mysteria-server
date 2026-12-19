@@ -22,9 +22,16 @@
 --      names that differ from an existing one only in case.
 --   3. Removes the duplicate username constraint/index of the old schema
 --      (unique_username, idx_profiles_username); profiles_username_key stays.
+--
+-- IF SOMETHING FAILS
+--   One transaction: an error changes nothing. If it stops with "canceling
+--   statement due to lock timeout", nothing changed (a game session was using the
+--   profiles table for a moment) - run it again a minute later.
 -- =============================================================================
 
 BEGIN;
+SET LOCAL lock_timeout = '5s';        -- never queue behind a busy table for long
+SET LOCAL statement_timeout = '60s';
 
 DO $pre$
 BEGIN
