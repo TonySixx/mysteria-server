@@ -30,7 +30,10 @@
 --      collect card backs: buy_pack, claim_challenge, buy_card_back,
 --      equip_card_back.
 --   4. A card back equipped without owning it (possible through the old profile
---      write permission) is put back to the default back.
+--      write permission) is put back to the default back. Impossible values a
+--      player could write through the old permissions are set to 0: a negative
+--      rank, negative wins/losses/draws/games, negative challenge progress (the
+--      grid shows how many rows were corrected).
 --   5. New tables and functions that later migrations create are no longer
 --      automatically open to anon/authenticated (default privileges of the
 --      postgres role). Each migration grants exactly what it needs.
@@ -283,6 +286,8 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres REVOKE EXECUTE ON FUNCTIONS FROM PUBL
 -- -----------------------------------------------------------------------------
 -- 4. Equipped card backs: only owned ones (or the default)
 -- -----------------------------------------------------------------------------
+-- (counts for the grid at the end; a session table, gone when the editor session ends)
+CREATE TEMP TABLE IF NOT EXISTS b20_counts (what text PRIMARY KEY, n bigint NOT NULL);
 DO $backs$
 DECLARE
     v_n integer;
@@ -291,7 +296,22 @@ BEGIN
        SET card_back_id = public._effective_card_back_id(p.id)
      WHERE p.card_back_id IS DISTINCT FROM public._effective_card_back_id(p.id);
     GET DIAGNOSTICS v_n = ROW_COUNT;
+    INSERT INTO pg_temp.b20_counts VALUES ('backs', v_n) ON CONFLICT (what) DO UPDATE SET n = EXCLUDED.n;
     RAISE NOTICE 'b20: % equipped card back(s) the player did not own put back to the default', v_n;
+
+    -- impossible values left by the old write permissions (nothing a real game produces)
+    UPDATE public.profiles p
+       SET rank        = GREATEST(p.rank, 0),
+           wins        = GREATEST(p.wins, 0),
+           losses      = GREATEST(p.losses, 0),
+           draws       = GREATEST(p.draws, 0),
+           total_games = GREATEST(p.total_games, 0)
+     WHERE p.rank < 0 OR p.wins < 0 OR p.losses < 0 OR p.draws < 0 OR p.total_games < 0;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    INSERT INTO pg_temp.b20_counts VALUES ('profiles', v_n) ON CONFLICT (what) DO UPDATE SET n = EXCLUDED.n;
+    UPDATE public.player_challenges pc SET progress = 0 WHERE pc.progress < 0;
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    INSERT INTO pg_temp.b20_counts VALUES ('progress', v_n) ON CONFLICT (what) DO UPDATE SET n = EXCLUDED.n;
 END
 $backs$;
 
@@ -427,7 +447,18 @@ SELECT 'info: client functions added by other migrations ([client:...] marker)',
           JOIN pg_namespace n ON n.oid = p.pronamespace
          WHERE n.nspname = 'public' AND COALESCE(obj_description(p.oid, 'pg_proc'), '') LIKE '[client:%')
 UNION ALL
-SELECT 'info: reconcile rows booked by b20', true,
+SELECT 'no negative rank, wins, losses, draws, games or challenge progress',
+       NOT EXISTS (SELECT 1 FROM public.profiles p
+                   WHERE p.rank < 0 OR p.wins < 0 OR p.losses < 0 OR p.draws < 0 OR p.total_games < 0)
+       AND NOT EXISTS (SELECT 1 FROM public.player_challenges pc WHERE pc.progress < 0), NULL
+UNION ALL
+SELECT 'info: equipped card backs put back to the default by this run', true,
+       (SELECT n::text FROM pg_temp.b20_counts WHERE what = 'backs')
+UNION ALL
+SELECT 'info: profiles / challenge rows with negative values set to 0 by this run', true,
+       (SELECT string_agg(n::text, ' / ' ORDER BY what DESC) FROM pg_temp.b20_counts WHERE what IN ('profiles', 'progress'))
+UNION ALL
+SELECT 'info: reconcile rows booked by b20 (all runs)', true,
        (SELECT count(*)::text FROM public.gold_transactions WHERE reason = 'reconcile');
 
 
@@ -445,6 +476,8 @@ SELECT 'info: reconcile rows booked by b20', true,
 --                    public.deck_cards, public.player_challenges, public.game_history TO anon, authenticated;
 -- GRANT SELECT ON TABLE public.cards, public.card_packs, public.challenges, public.heroes TO anon, authenticated;
 -- GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated;
+-- REVOKE ALL ON SEQUENCE public.gold_transactions_id_seq, public.legal_acceptances_id_seq,
+--                        public.username_changes_id_seq FROM anon, authenticated;   -- 2.0 ones: closed before b20 too
 -- GRANT EXECUTE ON FUNCTION public.create_profile(uuid, text, integer)       TO PUBLIC, anon, authenticated;
 -- GRANT EXECUTE ON FUNCTION public.purchase_card_pack(integer, uuid)         TO authenticated;
 -- GRANT EXECUTE ON FUNCTION public.award_challenge_completion(uuid, integer) TO PUBLIC, anon, authenticated;
@@ -498,6 +531,6 @@ SELECT 'info: reconcile rows booked by b20', true,
 -- CREATE POLICY "Users can view own currency" ON public.player_currency FOR SELECT USING ((auth.uid() = player_id));
 -- COMMIT;
 -- (The dropped overload purchase_card_pack(uuid, integer) was broken and is not restored.
---  Card backs put back to the default and the reconcile ledger rows stay; both are correct
---  in either version. Functions of other migrations that b20 closed must be re-granted by
+--  Card backs put back to the default, negative values set to 0 and the reconcile ledger
+--  rows stay; all are correct in either version. Functions of other migrations that b20 closed must be re-granted by
 --  their own migration.)

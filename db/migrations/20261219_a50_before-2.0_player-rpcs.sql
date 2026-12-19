@@ -214,7 +214,7 @@ BEGIN
     LOOP
         INSERT INTO public.player_cards (player_id, card_id, quantity)
         VALUES (v_uid, v_card.id, 1)
-        ON CONFLICT (player_id, card_id) DO UPDATE SET quantity = public.player_cards.quantity + 1
+        ON CONFLICT (player_id, card_id) DO UPDATE SET quantity = LEAST(GREATEST(public.player_cards.quantity, 0)::bigint + 1, 2147483647)::integer
         RETURNING quantity INTO v_owned;
 
         v_cards := v_cards || jsonb_build_object(
@@ -382,7 +382,11 @@ DECLARE
     v_ids     integer[];
     v_qty     integer[];
 BEGIN
-    IF char_length(v_name) NOT BETWEEN 1 AND 40 OR v_name ~ '[[:cntrl:]]' THEN
+    -- invisible / control characters (Unicode Cc, Cf, Zl, Zp: tabs, line breaks, zero-width
+    -- and direction marks...): the same explicit class the 2.0 client refuses (not
+    -- [[:cntrl:]], which depends on the database locale)
+    IF char_length(v_name) NOT BETWEEN 1 AND 40
+       OR v_name ~ '[\u0000-\u001F\u007F-\u009F\u00AD\u0600-\u0605\u061C\u06DD\u070F\u08E2\u180E\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]' THEN
         RAISE EXCEPTION 'deck_name_invalid' USING ERRCODE = 'P0001';
     END IF;
     -- Shape check first; each CASE branch only casts what it has checked is a number.

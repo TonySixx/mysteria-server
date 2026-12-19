@@ -57,3 +57,45 @@ RESET ROLE;
 SELECT test.check('capability probe: nothing written',
        (SELECT count(*) FROM public.match_results) = (test.get('mr_count'))::bigint);
 SELECT test.logout();
+
+-- =============================================================================
+-- N1 (re-check): impossible values written through the 1.x hole (rank, stats and
+-- challenge progress at -2^31 or 2^31-1, gold at the limit) must never stop a
+-- match from being recorded - for that player or the opponent.
+-- =============================================================================
+SET ROLE supabase_auth_admin;
+SELECT test.signup20('Minnie');
+SELECT test.signup20('Maxine');
+RESET ROLE;
+SELECT test.login('Minnie');
+SET ROLE authenticated;
+SELECT public.accept_challenge(c.id) FROM public.challenges c WHERE c.condition_type IN ('games_played', 'games_won', 'win_streak');
+SELECT test.works('extremes: the 1.x hole lets a player write rank, wins, losses, games = -2^31 (draws: CHECK >= 0)',
+       $$UPDATE public.profiles SET rank = -2147483648, wins = -2147483648, losses = -2147483648,
+                                     draws = 0, total_games = -2147483648 WHERE id = auth.uid()$$);
+SELECT test.works('extremes: ... and challenge progress = -2^31',
+       $$UPDATE public.player_challenges SET progress = -2147483648 WHERE player_id = auth.uid()$$);
+RESET ROLE;
+SELECT test.login('Maxine');
+SET ROLE authenticated;
+SELECT public.accept_challenge(c.id) FROM public.challenges c WHERE c.condition_type IN ('games_played', 'games_won', 'win_streak');
+SELECT test.works('extremes: rank, wins, losses, draws, games, gold = 2^31-1, challenge progress 2^31-1 (not completed)',
+       $$UPDATE public.profiles SET rank = 2147483647, wins = 2147483647, losses = 2147483647,
+                                     draws = 2147483647, total_games = 2147483647 WHERE id = auth.uid();
+         UPDATE public.player_currency SET gold_amount = 2147483647 WHERE player_id = auth.uid();
+         UPDATE public.player_challenges SET progress = 2147483647, completed = false WHERE player_id = auth.uid()$$);
+RESET ROLE;
+SELECT test.logout();
+SET ROLE service_role;
+SELECT test.put('xpre1', test.match('x-pre-1', 'pvp', 'Maxine', 'Minnie', 'player1'));
+SELECT test.put('xpre2', test.match('x-pre-2', 'pvp', 'Minnie', 'Maxine', 'player1'));
+RESET ROLE;
+SELECT test.check('extremes before b20: a loss at rank -2^31 is recorded (rank 0, rankDelta 2^31), the opponent''s win too',
+       test.side(test.get('xpre1'), 'player2') = '-/true/true/2147483648/0'
+       AND test.side(test.get('xpre1'), 'player1') = '-/true/true/0/0'
+       AND (SELECT count(*) FROM public.match_results WHERE game_id IN ('x-pre-1', 'x-pre-2')) = 2,
+       test.side(test.get('xpre1'), 'player1') || ' | ' || test.side(test.get('xpre1'), 'player2'));
+SELECT test.check('extremes before b20: a win from rank 0 against rank 2^31-1, stats saturate, no error',
+       test.record('Maxine') = '2147483622/2147483647/2147483647/2147483647/2147483647'
+       AND test.record('Minnie') = '25/-2147483646/-2147483647/-2147483647/0',
+       test.record('Maxine') || ' | ' || test.record('Minnie'));

@@ -499,14 +499,17 @@ SELECT 'players who must accept the Terms at their first 2.0 sign-in (info)', tr
 -- =============================================================================
 -- ROLLBACK (commented)
 -- =============================================================================
+-- Runs in the SQL editor as it is (role postgres). What it cannot undo, and why
+-- that is harmless: the trigger on_auth_user_created on auth.users (if a40 could
+-- create it) stays, because only the owner of auth.users (Supabase's auth
+-- service) may drop a trigger there - "must be owner of relation users" for
+-- postgres. Its function handle_new_user is therefore kept but turned into a
+-- no-op: a sign-up then creates only the auth user, exactly as before a40, and
+-- the 1.x client creates the profile itself (create_profile).
 -- BEGIN;
--- -- The trigger on auth.users can only be dropped by its table owner. If
--- -- "must be owner of table users" appears, drop it in Dashboard -> Database ->
--- -- Triggers, or neutralise it (postgres owns the function):
--- --   CREATE OR REPLACE FUNCTION public.handle_new_user() RETURNS trigger
--- --   LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$ BEGIN RETURN NULL; END $f$;
--- DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
--- DROP FUNCTION IF EXISTS public.handle_new_user();
+-- SET LOCAL lock_timeout = '5s';
+-- CREATE OR REPLACE FUNCTION public.handle_new_user() RETURNS trigger
+--   LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $f$ BEGIN RETURN NEW; END $f$;
 -- DROP FUNCTION IF EXISTS public.set_username(text);
 -- DROP FUNCTION IF EXISTS public.check_username(text);
 -- DROP FUNCTION IF EXISTS public.accept_terms(text, text, boolean);
