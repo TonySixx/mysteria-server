@@ -8,6 +8,7 @@ const { HEROES } = require('../game/ai/heroes');
 const { createWorld, createRandom, getActions, applyAction } = require('../game/ai/simulator');
 const { playGame, createPlannerPlayer } = require('../scripts/arena-lib');
 const { createState } = require('./helpers');
+const { AIScheduler } = require('../game/ai/scheduler');
 
 const { easy, medium, hard } = DIFFICULTIES;
 const heroes = Object.keys(HEROES);
@@ -142,29 +143,80 @@ test('Hry z náhodných karet engine ani AI neshodí', () => {
     }
 });
 
+// Rozehraný stav, ve kterém má těžká AI hodně možností
+const busyState = () => createState(
+    {
+        hand: ['Nimble Sprite', 'Shield Bearer', 'Frost Knight', 'Phoenix', 'Magic Arrows', 'Mana Wyrm', 'Battle Cry'],
+        field: ['Twin Blade', 'Earth Golem', 'Death Prophet', 'Mana Wyrm']
+    },
+    { field: ['Earth Golem', 'Frost Knight', 'Phoenix', 'Mana Wyrm', 'Twin Blade'] }
+);
+
+// Měří, co plánovač opravdu dělá: nejdelší úsek výpočtu bez přerušení (čas procesoru,
+// viz scheduler.js), ne mezery ve smyčce událostí, které na vytíženém stroji vznikají
+// i bez výpočtu. Časový limit hlídají hodiny, proto ho kontrolujeme s rezervou.
 test('Plánování nechá server obsluhovat ostatní a dodrží časový limit', async () => {
-    const state = createState(
-        {
-            hand: ['Nimble Sprite', 'Shield Bearer', 'Frost Knight', 'Phoenix', 'Magic Arrows', 'Mana Wyrm', 'Battle Cry'],
-            field: ['Twin Blade', 'Earth Golem', 'Death Prophet', 'Mana Wyrm']
-        },
-        { field: ['Earth Golem', 'Frost Knight', 'Phoenix', 'Mana Wyrm', 'Twin Blade'] }
-    );
-    let longestBlock = 0;
-    let last = performance.now();
-    let running = true;
-    const tick = () => {
-        longestBlock = Math.max(longestBlock, performance.now() - last);
-        last = performance.now();
-        if (running) setImmediate(tick);
-    };
+    const scheduler = new AIScheduler();
+    const timeLimit = 300;
     const startedAt = performance.now();
-    setImmediate(tick);
-    const result = await planTurnAsync(state, 0, snapshotCatalog, { ...hard.profile, timeLimit: 300 }, 1);
-    running = false;
+    const result = await planTurnAsync(busyState(), 0, snapshotCatalog, { ...hard.profile, timeLimit }, 1, scheduler);
     assert.ok(result.plan.length > 0);
-    assert.ok(longestBlock < 150, `server stál ${longestBlock.toFixed(0)} ms`);
-    assert.ok(performance.now() - startedAt < 1200);
+    assert.ok(scheduler.stats.turns > 5, 'výpočet běžel po úsecích');
+    assert.ok(scheduler.stats.longestSliceMs < 50, `úsek výpočtu trval ${scheduler.stats.longestSliceMs.toFixed(0)} ms`);
+    assert.ok(performance.now() - startedAt < timeLimit + 900);
+});
+
+test('Dvacet souběžných těžkých AI: úseky zůstanou krátké a každé rozhodnutí přijde včas', async () => {
+    const scheduler = new AIScheduler();
+    const timeLimit = 400;
+    const durations = await Promise.all(Array.from({ length: 20 }, async (_, i) => {
+        const startedAt = performance.now();
+        const result = await planTurnAsync(busyState(), 0, snapshotCatalog, { ...hard.profile, timeLimit }, i + 1, scheduler);
+        assert.ok(result.plan.length > 0, 'i se zkráceným hledáním AI něco zahraje');
+        return performance.now() - startedAt;
+    }));
+    assert.ok(scheduler.stats.longestSliceMs < 50, `úsek výpočtu trval ${scheduler.stats.longestSliceMs.toFixed(0)} ms`);
+    // Bez zátěže stroje skončí všechna do limitu; rezerva je jen pro vytížený stroj
+    assert.ok(Math.max(...durations) < timeLimit * 2, `nejdelší rozhodnutí ${Math.max(...durations).toFixed(0)} ms`);
+});
+
+test('Plánovač: nejvýš rozpočet práce za úsek, hry se střídají, hry po termínu mají přednost', async () => {
+    let clock = 0;
+    const order = [];
+    const ticks = [];
+    const scheduler = new AIScheduler({ budgetMs: 10, quantumMs: 2, now: () => clock, defer: fn => ticks.push(fn) });
+    function* job(name, steps) {
+        for (let i = 0; i < steps; i++) {
+            order.push(name);
+            clock += 1;
+            yield;
+        }
+        return name;
+    }
+    const a = scheduler.run(job('a', 30), 100);
+    const b = scheduler.run(job('b', 30), 100);
+    const late = scheduler.run(job('late', 3), -1);
+    // Úseky: každý nejvýš 10 kroků po 1 ms
+    let turns = 0;
+    while (ticks.length > 0) {
+        const before = order.length;
+        ticks.shift()();
+        turns++;
+        assert.ok(order.length - before <= 10, `úsek ${turns} udělal ${order.length - before} kroků`);
+    }
+    assert.deepEqual(await Promise.all([a, b, late]), ['a', 'b', 'late']);
+    // Hra po termínu doběhne první, pak se a a b střídají po dvou krocích
+    assert.deepEqual(order.slice(0, 9), ['late', 'late', 'late', 'a', 'a', 'b', 'b', 'a', 'a']);
+    assert.equal(scheduler.pending, 0);
+});
+
+test('Plánovač: chyba výpočtu odmítne jen jeho rozhodnutí', async () => {
+    const scheduler = new AIScheduler();
+    function* broken() { yield; throw new Error('chyba'); }
+    function* fine() { yield; return 'ok'; }
+    const results = await Promise.allSettled([scheduler.run(broken()), scheduler.run(fine())]);
+    assert.equal(results[0].status, 'rejected');
+    assert.equal(results[1].value, 'ok');
 });
 
 test('Neznámá nebo chybějící obtížnost znamená střední', () => {

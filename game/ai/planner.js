@@ -6,15 +6,21 @@
 //    chce, odpoví na ně simulovaný soupeř. Vyhrává plán s nejlepším průměrem.
 //    Díky novým odhadům AI nespoléhá na plán, kterému při hledání jen přálo štěstí.
 //
-// Funkce planTurn je generátor: pravidelně se vzdává řízení, aby výpočet
-// neblokoval ostatní hry na serveru.
+// Funkce planTurn je generátor: po každých pár krocích se vzdává řízení. Ve hře ji
+// pouští společný plánovač (scheduler.js), který střídá všechny hry proti AI a mezi
+// krátkými úseky nechá server obsluhovat ostatní. Po termínu (isOutOfTime) výpočet
+// skončí co nejdřív s tím nejlepším, co zatím má.
 
+const { performance } = require('node:perf_hooks');
 const { withRandom, getRandomCalls } = require('../engineUtils');
 const { createRandom, createWorld, getActions, applyAction, endTurn, getSignature, canAttack } = require('./simulator');
 const { evaluate, getPotential, DEFAULT_WEIGHTS, WIN } = require('./evaluation');
+const { shared } = require('./scheduler');
 
 const MAX_DEPTH = 16;
-const YIELD_EVERY = 24;
+// Po kolika simulovaných akcích se výpočet vzdá řízení (jeden krok musí být krátký,
+// plánovač kontroluje čas jen mezi kroky)
+const YIELD_EVERY = 2;
 
 const getPlanKey = plan => plan.map(action =>
     `${action.type}:${action.cardName || action.attackerName || ''}:${action.position ?? ''}:${action.targetName || ''}`
@@ -30,8 +36,12 @@ function* searchPlans(world, rng, profile, playerIndex, limit, isOutOfTime) {
     for (let depth = 0; depth < MAX_DEPTH && beam.length > 0; depth++) {
         const next = [];
         for (const node of beam) {
-            for (const action of getActions(node.state)) {
+            const actions = getActions(node.state);
+            yield;
+            for (const action of actions) {
                 if (++steps % YIELD_EVERY === 0) yield;
+                // První úroveň (každá možná první akce) se prohledá vždy celá
+                if (depth > 0 && isOutOfTime()) break;
 
                 const callsBefore = getRandomCalls();
                 const state = withRandom(rng, () => applyAction(node.state, action));
@@ -54,6 +64,7 @@ function* searchPlans(world, rng, profile, playerIndex, limit, isOutOfTime) {
                 let score = evaluate(state, playerIndex, weights);
                 if (isRandom) {
                     // Nejistý výsledek hodnotíme průměrem, ne jedním šťastným pokusem
+                    yield;
                     for (let i = 0; i < 2; i++) {
                         const other = withRandom(rng, () => applyAction(node.state, action));
                         score += Math.max(-WIN / 100, Math.min(WIN / 100, evaluate(other, playerIndex, weights)));
@@ -76,6 +87,7 @@ function* searchPlans(world, rng, profile, playerIndex, limit, isOutOfTime) {
 function* simulateNextTurn(state, rng, beamWidth, weights, isOutOfTime) {
     const nextState = withRandom(rng, () => endTurn(state));
     if (nextState.gameOver) return nextState;
+    yield;
 
     const [best] = yield* searchPlans(
         nextState, rng, { beamWidth, weights }, nextState.currentPlayer, 1, isOutOfTime
@@ -84,10 +96,11 @@ function* simulateNextTurn(state, rng, beamWidth, weights, isOutOfTime) {
 }
 
 // Přehraje plán v jiném odhadu; akce, které v něm nejdou provést, vynechá
-function replayPlan(world, plan, rng) {
+function* replayPlan(world, plan, rng) {
     let state = world;
-    for (const action of plan) {
+    for (const [index, action] of plan.entries()) {
         if (state.gameOver) break;
+        if (index > 0 && index % YIELD_EVERY === 0) yield;
         state = withRandom(rng, () => applyAction(state, action)) || state;
     }
     return state;
@@ -106,6 +119,7 @@ function* planTurn(game, playerIndex, catalog, profile, seed, isOutOfTime = () =
     for (let i = 0; i < profile.searchWorlds; i++) {
         if (i > 0 && isOutOfTime()) break;
         const world = withRandom(rng, () => createWorld(game, playerIndex, catalog, rng));
+        yield;
         const found = yield* searchPlans(world, rng, profile, playerIndex, profile.candidates, isOutOfTime);
         if (found[0].score === WIN) return { plan: found[0].plan, score: WIN };
         for (const { plan, score } of found) {
@@ -122,10 +136,12 @@ function* planTurn(game, playerIndex, catalog, profile, seed, isOutOfTime = () =
     for (let i = 0; i < profile.evaluationWorlds && pool.length > 1; i++) {
         const worldSeed = Math.floor(rng() * 4294967296);
         for (const candidate of pool) {
+            if (isOutOfTime()) break;
             // Všechny plány porovnáváme ve stejném světě a se stejnou náhodou
             const worldRng = createRandom(worldSeed);
             const world = createWorld(game, playerIndex, catalog, worldRng);
-            let state = replayPlan(world, candidate.plan, worldRng);
+            yield;
+            let state = yield* replayPlan(world, candidate.plan, worldRng);
             // Odpověď soupeře a případně i vlastní následující tah
             for (const beamWidth of profile.lookahead || []) {
                 if (state.gameOver) break;
@@ -143,6 +159,9 @@ function* planTurn(game, playerIndex, catalog, profile, seed, isOutOfTime = () =
     }
 
     const getScore = candidate => candidate.count > 0 ? candidate.total / candidate.count : candidate.searchScore;
+    // Došel-li čas uprostřed ověřování, rozhodují jen ověřené plány (skóre ověření
+    // a hledání nejsou na stejné stupnici)
+    if (pool.some(candidate => candidate.count > 0)) pool = pool.filter(candidate => candidate.count > 0);
     if (profile.noise) {
         // Slabší úrovně plány nehodnotí přesně, takže občas zvolí horší
         for (const candidate of pool) candidate.noise = (rng() + rng() + rng() - 1.5) * profile.noise;
@@ -159,20 +178,14 @@ function planTurnSync(...args) {
     return step.value;
 }
 
-// Počítá po krátkých úsecích, mezi kterými server obsluhuje ostatní hry
-async function planTurnAsync(game, playerIndex, catalog, profile, seed) {
-    const deadline = Date.now() + profile.timeLimit;
-    const generator = planTurn(game, playerIndex, catalog, profile, seed, () => Date.now() > deadline);
-    let sliceEnd = Date.now() + 10;
-    let step = generator.next();
-    while (!step.done) {
-        if (Date.now() > sliceEnd) {
-            await new Promise(resolve => setImmediate(resolve));
-            sliceEnd = Date.now() + 10;
-        }
-        step = generator.next();
-    }
-    return step.value;
+// Rezerva před časovým limitem obtížnosti na dokončení rozhodnutí po termínu
+const deadlineMargin = timeLimit => Math.min(100, timeLimit * 0.1);
+
+// Počítá ve společném plánovači; rozhodnutí je hotové do profile.timeLimit
+function planTurnAsync(game, playerIndex, catalog, profile, seed, scheduler = shared) {
+    const deadline = performance.now() + profile.timeLimit - deadlineMargin(profile.timeLimit);
+    const generator = planTurn(game, playerIndex, catalog, profile, seed, () => performance.now() > deadline);
+    return scheduler.run(generator, deadline);
 }
 
 module.exports = { planTurn, planTurnSync, planTurnAsync };

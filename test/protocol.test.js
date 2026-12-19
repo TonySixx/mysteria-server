@@ -591,7 +591,7 @@ test('Tah odmítnutý pravidly: soupeř nedostane nic, ani animaci, ani kartu', 
     // Jednotka, která už útočila
     game().players[0].field[1].hasAttacked = true;
     alice.client('attack', { attackerIndex: 1, targetIndex: 0, isHeroTarget: false });
-    assert.equal(finalView(alice).notification, 'Tato jednotka již v tomto kole útočila!');
+    assert.equal(finalView(alice).notification, 'This unit has already attacked this turn!');
     // Cizí tah
     bob.client('playCard', { cardIndex: 0 });
     reply = finalView(bob);

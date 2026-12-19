@@ -189,8 +189,15 @@ class MatchRecorder {
         return promise;
     }
 
-    async _recordNow(result) {
+    // 'missing' (LEGACY) only on a database that was never seen as 2.0 (re-check NEW-L1)
+    async _recordState() {
         const state = await this.caps.ensureKnown('recordMatchResult');
+        if (state === 'missing' && typeof this.caps.isV2Database === 'function' && this.caps.isV2Database()) return 'unknown';
+        return state;
+    }
+
+    async _recordNow(result) {
+        const state = await this._recordState();
         if (state === 'missing') return this._legacy(result);
 
         // Write ahead: on disk before anything is sent.
@@ -330,7 +337,7 @@ class MatchRecorder {
         const { result } = entry;
         const gameId = result.gameId;
         const attempts = (entry.attempts || 0) + 1;
-        const state = await this.caps.ensureKnown('recordMatchResult');
+        const state = await this._recordState();
         if (state === 'missing') {
             if (entry.attemptedV2) {
                 // It may already be recorded by record_match_result: a LEGACY write could pay it twice.

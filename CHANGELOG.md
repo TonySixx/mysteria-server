@@ -1,5 +1,17 @@
 # Changelog
 
+## [2026-12-19] AI pod zátěží a drobnosti z kontroly
+### Změněno
+- Všechny hry proti AI plánují ve společném plánovači (`game/ai/scheduler.js`): za jeden průchod smyčkou událostí nejvýš 16 ms výpočtu AI dohromady, hry se střídají a hry po svém termínu dokončí rozhodnutí přednostně. Víc souběžných her znamená mělčí hledání, ne pomalejší server. Plánování se vzdává řízení po menších krocích a po termínu skončí hned (ověřování plánů i hlubší úrovně hledání); každé rozhodnutí má rezervu 10 % (nejvýš 100 ms) před limitem obtížnosti
+- `rewardEarned` nese vždy `gameId` (i pro klienta 1.x)
+- Mirror Entity nenabízí jako cíl jednotku se stejným útokem a zdravím (kopie by nic nezměnila); se zvoleným cílem se spuštění vždy ohlásí událostí `triggered`
+### Opraveno
+- Hráč, který zrušil hledání během zakládání hry proti AI, se po nepovedeném startu už neukazuje ostatním jako „ve hře“
+- Návrat do skončené hry pošle odměnu každému spojení jen jednou a vždy nejnovější známou (po pozdějším zápisu výsledku už ne starší „neuloženo“); ze dvou skončených her v paměti vybere tu poslední
+- Emoce se po konci hry nepřeposílají (klient 2.0 dostane `GAME_OVER`)
+- Poslední český text pro klienta 1.x („Tato jednotka již v tomto kole útočila!“) je anglicky
+- Test rychlosti AI měří délku úseků výpočtu (čas procesoru), ne mezery ve smyčce událostí, které na vytíženém stroji vznikají i bez výpočtu
+
 ## [2026-12-19] Cílení kouzel, battlecry a schopností; bezpečnost zpráv
 ### Přidáno
 - Kouzla, schopnosti hrdinů a šest battlecry míří na cíl, který hráč vybere (`remake-design/TARGETING-PROPOSAL.md`): Fireball, Lightning Bolt, Hellfire a Unity Strike na nepřátelskou postavu, Frostbolt, Holy Strike, Death Touch, Soothing Return a Mind Control na nepřátelskou jednotku, léčení na vlastní postavu; Fire Elemental, Shadow Assassin, Lava Golem, Water Elemental, Frost Warden, Mirror Entity; Lesser Heal, Protect, Battle Command a Frost Nova. Pravidla jsou v `game/targeting.js`

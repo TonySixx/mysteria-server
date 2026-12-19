@@ -129,6 +129,40 @@ class GameManager {
         this.profileProvider = options.profileProvider || legacy.profileProvider;
         this.catalogProvider = options.catalogProvider || legacy.catalogProvider;
         this.protocolVersionOf = options.protocolVersionOf || defaultProtocolVersionOf;
+        this.watchLateSummaries(this.matchRecorder);
+    }
+
+    // Výsledek zapsaný později doručí hráčům recorder sám (meta/recorder.js onLateSummary,
+    // meta/rewards.js). Hra, která je ještě v paměti, si ho zapamatuje, aby návrat do
+    // ní poslal nejnovější stav odměny a ne ten starší (recorded: false).
+    watchLateSummaries(recorder) {
+        if (!recorder || typeof recorder.onLateSummary !== 'function' || recorder.onLateSummary.watchedBy === this) return;
+        const deliver = recorder.onLateSummary;
+        const watched = (result, summary) => {
+            try {
+                this.noteLateSummary(result, summary);
+            } catch (error) {
+                console.error('Pozdější výsledek se nepodařilo zapamatovat:', error);
+            }
+            return deliver.call(recorder, result, summary);
+        };
+        watched.watchedBy = this;
+        recorder.onLateSummary = watched;
+    }
+
+    noteLateSummary(result, summary) {
+        const game = result && this.games.get(result.gameId);
+        if (!game || !game.rewards) return;
+        game.players.forEach((player, index) => {
+            if (player.socket.isAI) return;
+            const side = summary && summary[index === 0 ? 'player1' : 'player2'];
+            if (!side || typeof side !== 'object') return;
+            const message = this.rewardMessage(game, index, side);
+            if (!message) return;
+            game.rewards[index] = { ...message, gameId: game.gameId, delayed: true };
+            // recorder ho právě posílá připojenému hráči (rewardEarned s delayed: true)
+            game.rewardSent[index] = new WeakSet(this.isConnected(player.socket) ? [player.socket] : []);
+        });
     }
 
     // Klient Supabase pro výchozí (LEGACY) rozhraní; vytvoří se až při prvním použití
@@ -535,6 +569,8 @@ class GameManager {
             if (this.pendingAIStarts.get(playerSocket.id) === pending) this.pendingAIStarts.delete(playerSocket.id);
             if (this.games.has(gameId)) this.removeGame(gameId);
             this.release(userId, playerSocket, gameId);
+            // Mezitím (cancelSearch) mohl stav ukázat rezervaci jako in_game
+            if (userId) this.updatePlayerStatus(userId, this.statusOf(userId));
             throw error;
         }
     }
@@ -1000,7 +1036,7 @@ class GameManager {
         if (attacker.hasAttacked) {
             this.rejectRequest(gameId, playerIndex, requestId, 'UNIT_CANNOT_ATTACK', {
                 text: 'This unit has already attacked this turn!',
-                legacyText: 'Tato jednotka již v tomto kole útočila!'
+                legacyText: 'This unit has already attacked this turn!'
             });
             return;
         }
@@ -1122,8 +1158,12 @@ class GameManager {
     handleEmote(gameId, playerIndex, data) {
         const game = this.games.get(gameId);
         if (!game) return;
-        const player = game.players[playerIndex];
         const requestId = requests.readRequestId(data);
+        // Po konci hry se emoce nepřeposílají (klient 2.0 dostane GAME_OVER)
+        if (game.gameOver) {
+            this.rejectRequest(gameId, playerIndex, Number.isNaN(requestId) ? null : requestId, 'GAME_OVER', { legacySilent: true });
+            return;
+        }
         const emote = requests.readEmote(data);
         if (!emote || Number.isNaN(requestId)) {
             this.rejectRequest(gameId, playerIndex, Number.isNaN(requestId) ? null : requestId,
@@ -1273,14 +1313,18 @@ class GameManager {
             console.error(`Výsledek hry ${game.gameId} se nepodařilo zapsat:`, error);
         }
         game.rewards = [];
+        // Komu už aktuální stav odměny přišel (každé spojení ho dostane nejvýš jednou)
+        game.rewardSent = [];
         game.players.forEach((player, index) => {
             if (player.socket.isAI) return;
             const side = summary ? summary[index === 0 ? 'player1' : 'player2'] : null;
             const message = this.rewardMessage(game, index, side);
-            game.rewards[index] = message;
+            game.rewards[index] = message ? { ...message, gameId: game.gameId } : null;
+            game.rewardSent[index] = new WeakSet();
             if (!message) return;
             try {
-                player.socket.emit('rewardEarned', message);
+                game.rewardSent[index].add(player.socket);
+                player.socket.emit('rewardEarned', game.rewards[index]);
             } catch (error) {
                 console.error(`rewardEarned hry ${game.gameId} se nepodařilo odeslat:`, error);
             }
@@ -1357,6 +1401,7 @@ class GameManager {
         if (pendingAI) {
             this.pendingAIStarts.delete(socket.id);
             this.release(socket.userId, socket, pendingAI.gameId);
+            if (socket.userId) this.updatePlayerStatus(socket.userId, this.statusOf(socket.userId));
         }
         const binding = this.bindings.get(socket);
         if (binding) this.handleDisconnect(binding.gameId, binding.playerIndex, socket);
@@ -1476,10 +1521,14 @@ class GameManager {
     // nerezervuje a listenery se nevážou.
     reconnectToFinishedGame(socket, userId, seq) {
         if (!userId) return false;
-        for (const game of this.games.values()) {
-            if (!game.gameOver) continue;
+        // Má-li účet v paměti víc skončených her, platí ta poslední
+        let game = null;
+        for (const candidate of this.games.values()) {
+            if (!candidate.gameOver || !candidate.players.some(player => !player.socket.isAI && player.userId === userId)) continue;
+            if (!game || (candidate.endedAt || 0) >= (game.endedAt || 0)) game = candidate;
+        }
+        if (game) {
             const playerIndex = game.players.findIndex(player => !player.socket.isAI && player.userId === userId);
-            if (playerIndex === -1) continue;
             // Socket z jiné živé hry ne
             const bound = this.bindings.get(socket);
             if (bound && bound.gameId !== game.gameId && this.games.get(bound.gameId) && !this.games.get(bound.gameId).gameOver) return false;
@@ -1493,8 +1542,13 @@ class GameManager {
             const gameState = this.createPlayerView(game, playerIndex);
             gameState.events = this.eventsSince(game, playerIndex, seq);
             socket.emit('reconnectedToGame', { gameId: game.gameId, gameState });
+            // Nejnovější známý stav odměny, každému spojení jednou
             const reward = game.rewards && game.rewards[playerIndex];
-            if (reward) socket.emit('rewardEarned', reward);
+            const sent = game.rewardSent && game.rewardSent[playerIndex];
+            if (reward && sent && !sent.has(socket)) {
+                sent.add(socket);
+                socket.emit('rewardEarned', reward);
+            }
             return true;
         }
         return false;
