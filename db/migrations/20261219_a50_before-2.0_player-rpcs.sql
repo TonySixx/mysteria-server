@@ -383,8 +383,9 @@ DECLARE
     v_qty     integer[];
 BEGIN
     -- invisible / control characters (Unicode Cc, Cf, Zl, Zp: tabs, line breaks, zero-width
-    -- and direction marks...): the same explicit class the 2.0 client refuses (not
-    -- [[:cntrl:]], which depends on the database locale)
+    -- and direction marks...), explicit and locale-independent (not [[:cntrl:]]); the 2.0
+    -- client refuses a superset. Emoji joined with U+200D and text with U+200C are refused
+    -- too (both joiners are Cf). Needs standard_conforming_strings = on (the default).
     IF char_length(v_name) NOT BETWEEN 1 AND 40
        OR v_name ~ '[\u0000-\u001F\u007F-\u009F\u00AD\u0600-\u0605\u061C\u06DD\u070F\u08E2\u180E\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]' THEN
         RAISE EXCEPTION 'deck_name_invalid' USING ERRCODE = 'P0001';

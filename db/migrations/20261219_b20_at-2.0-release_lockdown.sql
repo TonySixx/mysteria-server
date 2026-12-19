@@ -456,7 +456,7 @@ SELECT 'info: equipped card backs put back to the default by this run', true,
        (SELECT n::text FROM pg_temp.b20_counts WHERE what = 'backs')
 UNION ALL
 SELECT 'info: profiles / challenge rows with negative values set to 0 by this run', true,
-       (SELECT string_agg(n::text, ' / ' ORDER BY what DESC) FROM pg_temp.b20_counts WHERE what IN ('profiles', 'progress'))
+       (SELECT string_agg(n::text, ' / ' ORDER BY what) FROM pg_temp.b20_counts WHERE what IN ('profiles', 'progress'))
 UNION ALL
 SELECT 'info: reconcile rows booked by b20 (all runs)', true,
        (SELECT count(*)::text FROM public.gold_transactions WHERE reason = 'reconcile');

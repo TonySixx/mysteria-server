@@ -432,8 +432,8 @@ refuses malformed values (CHECK constraints).
   A short word inside a longer name never counts (changed 2026-12-19 after the re-check: the former
   `ai-…` / `…-ai` affix rule renamed real names such as `Ai-Lin`). Test cases (harness stage 3):
   reserved — `admin`, `Admin1`, `Moderator1`, `Mod_2`, `Mysteria1`, `A_I`, `AI1`, `Bot99`, `Nyx-the-Seer`,
-  `Sister_Maren`, `Ragna_Ironfist`, `_moderator_`, `Admin_Bob`, `Admin1-Bob`, `Mysteria_Team`,
-  `Official-News`, `administrator_x`; allowed — `Badminton`, `Nyxie`, `Robot_Wars`, `12345`, `Ai-Lin`,
+  `Sister_Maren`, `Ragna_Ironfist`, `Admin_Bob`, `Admin1-Bob`, `Mysteria_Team`,
+  `Official-News`, `administrator_x` (`_moderator_` is refused earlier, as `invalid_characters`); allowed — `Badminton`, `Nyxie`, `Robot_Wars`, `12345`, `Ai-Lin`,
   `cool-ai`, `AI_Player`, `Kaiser`, `Bob_Admin`, `Supporter`, `Modest`, `Botanist`. Uniqueness ignoring
   case is checked separately.
   b10 renames existing violators with `_sanitize_username`: Latin letters lose their accents
@@ -446,11 +446,14 @@ refuses malformed values (CHECK constraints).
   `merlin` keeps it), `Ignis→player_####`, `Admin1→player_####`, 33-char name → first 20). The DB then
   refuses violations (CHECK + unique index). Any later change of `username_problem` must come with a
   rename pass (the CHECK would otherwise refuse profile updates of now-invalid names).
-* **Deck names** (`save_deck`): 1–40 characters after trimming spaces, none from the explicit
-  invisible/control class the 2.0 client also refuses (Unicode Cc, Cf, Zl, Zp:
+* **Deck names** (`save_deck`): 1–40 characters after trimming spaces, none from this explicit
+  invisible/control class (Unicode Cc, Cf, Zl, Zp; the 2.0 client refuses a superset, e.g. also the
+  astral Cf tag characters, so it never sends a name the database refuses:
   `[\u0000-\u001F\u007F-\u009F\u00AD\u0600-\u0605\u061C\u06DD\u070F\u08E2\u180E\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]`,
-  locale-independent, unlike `[[:cntrl:]]`); everything else, including accents, other scripts and
-  emoji, is allowed → `deck_name_invalid`.
+  locale-independent, unlike `[[:cntrl:]]`) → `deck_name_invalid`. Accents, other scripts and single
+  emoji are allowed; emoji joined into one picture with U+200D (👨‍👩‍👧, 🏳️‍🌈) and text using U+200C
+  (e.g. Persian) are refused, because those joiners are Cf. The pattern needs
+  `standard_conforming_strings = on` (default on Postgres, Supabase and PostgREST).
   The HTML-in-username XSS vector disappears with b10 (no `<`, `>`, `&`, quotes possible); the server must
   still escape (section 11).
   **Markup in usernames, step by step** (security review 2026-12-19): from a10 every name set through a
