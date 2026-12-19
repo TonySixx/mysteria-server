@@ -63,10 +63,29 @@ function attachPacketGuards(socket, { now = Date.now, log = console } = {}) {
     let floodStart = now();
     let dropped = 0;
 
+    // true when the socket was disconnected
+    const countDrop = time => {
+        if (time - floodStart > FLOOD_WINDOW_MS) {
+            floodStart = time;
+            dropped = 0;
+        }
+        dropped += 1;
+        if (dropped > FLOOD_LIMIT) {
+            log.warn('[meta] socket disconnected for flooding');
+            socket.disconnect(true);
+            return true;
+        }
+        return false;
+    };
+
     socket.use((packet, next) => {
         const event = packet[0];
-        if (typeof event !== 'string' || event.length > 64) return;   // dropped
         const time = now();
+        // No client sends these: dropped, and counted as flooding (SECURITY review L-1).
+        if (typeof event !== 'string' || event.length > 64) {
+            countDrop(time);
+            return;
+        }
         const group = GROUP_OF_EVENT.get(event) || 'other';
         let bucket = buckets.get(group);
         if (!bucket) {
@@ -85,16 +104,7 @@ function attachPacketGuards(socket, { now = Date.now, log = console } = {}) {
             return;
         }
 
-        if (time - floodStart > FLOOD_WINDOW_MS) {
-            floodStart = time;
-            dropped = 0;
-        }
-        dropped += 1;
-        if (dropped > FLOOD_LIMIT) {
-            log.warn('[meta] socket disconnected for flooding');
-            socket.disconnect(true);
-            return;
-        }
+        if (countDrop(time)) return;
         if (LOBBY_STARTS.has(event) || time - (lastAnswerAt.get(group) ?? -Infinity) >= ANSWER_INTERVAL_MS) {
             lastAnswerAt.set(group, time);
             refuse(socket, event, packet, 'RATE_LIMITED', 'Too many requests. Slow down a little.');

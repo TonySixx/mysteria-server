@@ -34,7 +34,8 @@ async function startServer({ env = {}, handlers = { tables: { profiles: profiles
     });
     const log = silentLog();
     const server = createGameServer({
-        config, supabase: createFakeSupabase(handlers), GameManagerClass: FakeGameManager, log, ...options
+        config, supabase: createFakeSupabase(handlers), GameManagerClass: FakeGameManager, log,
+        capabilityOptions: { confirmRetryMs: 1 }, ...options
     });
     const { port } = await server.start(0);
     const clients = [];
@@ -301,8 +302,8 @@ test('limity: zahlcení chatem a joinGame se zahodí a odesílatel dostane RATE_
     assert.equal(responses.filter(response => response.code === 'RATE_LIMITED').length, 3);
 });
 
-test('limity: zahlcující socket se odpojí; příliš mnoho připojení z jedné adresy se odmítne', async t => {
-    const env = await startServer({ connectionLimit: { capacity: 2, perSecond: 0 } });
+test('limity: zahlcující socket se odpojí; adresu blokují jen neúspěšná přihlášení, ne úspěšní hráči (M-2)', async t => {
+    const env = await startServer({ connectionGate: { failuresPerAddress: 2, failureRefillPerSecond: 0 } });
     t.after(() => env.close());
     const client = env.connect({ token: await mintToken() });
     await connected(client);
@@ -310,10 +311,86 @@ test('limity: zahlcující socket se odpojí; příliš mnoho připojení z jedn
     for (let i = 0; i < 200; i++) client.emit('playCard', { cardIndex: 0 });
     await dropped;
 
-    await connected(env.connect({ token: await mintToken({ sub: USERS.bob }) }));
-    const refused = await once(env.connect({ token: await mintToken({ sub: USERS.carol }) }), 'connect_error');
-    assert.match(refused.message, /websocket error|too many|xhr/i);
+    // many players behind one address: successful sign-ins do not use the address budget
+    for (let i = 0; i < 6; i++) {
+        const socket = env.connect({ token: await mintToken({ sub: [USERS.bob, USERS.carol][i % 2] }) });
+        await connected(socket);
+        socket.close();
+    }
+    // two refused sign-ins use it up ...
+    for (let i = 0; i < 2; i++) {
+        const refused = await once(env.connect({ token: 'garbage' }), 'connect_error');
+        assert.equal(refused.data.code, 'AUTH_TOKEN_INVALID');
+    }
+    // ... and then the address is refused before any token is checked
+    const blocked = await once(env.connect({ token: await mintToken({ sub: USERS.carol }) }), 'connect_error');
+    assert.match(blocked.message, /websocket error|too many failed sign-ins|xhr/i);
     assert.equal(env.server.sessions.get(USERS.carol), null);
+});
+
+test('limity: X-Forwarded-For se čte zprava podle TRUST_PROXY; klientem podvržené položky vlevo nic nemění (M-2, L-5)', async t => {
+    const { clientAddress } = require('../meta/app');
+    const req = header => ({ socket: { remoteAddress: '10.9.9.9' }, headers: header ? { 'x-forwarded-for': header } : {} });
+    assert.equal(clientAddress(req('1.1.1.1, 203.0.113.7'), 0), '10.9.9.9');
+    assert.equal(clientAddress(req('1.1.1.1, 203.0.113.7'), 1), '203.0.113.7');
+    assert.equal(clientAddress(req('1.1.1.1, 2.2.2.2, 203.0.113.7'), 2), '2.2.2.2');
+    assert.equal(clientAddress(req(null), 1), '10.9.9.9');
+
+    const env = await startServer({ env: { TRUST_PROXY: '1' }, connectionGate: { failuresPerAddress: 2, failureRefillPerSecond: 0 } });
+    t.after(() => env.close());
+    // the attacker varies the left entry; the proxy's (right) entry stays 203.0.113.7
+    for (let i = 0; i < 2; i++) {
+        await once(env.connect({ token: 'garbage' }, { extraHeaders: { 'X-Forwarded-For': `10.0.0.${i}, 203.0.113.7` } }), 'connect_error');
+    }
+    const blocked = await once(env.connect({ token: await mintToken() },
+        { extraHeaders: { 'X-Forwarded-For': '10.0.0.99, 203.0.113.7' } }), 'connect_error');
+    assert.match(blocked.message, /websocket error|too many failed sign-ins|xhr/i);
+    // another client address (as the proxy reports it) is not affected
+    await connected(env.connect({ token: await mintToken() }, { extraHeaders: { 'X-Forwarded-For': '198.51.100.4' } }));
+});
+
+test('limity: přihlášení jednoho účtu jsou omezená; globální pojistka nejde vyčerpat z jedné adresy (M-2)', async t => {
+    const env = await startServer({ connectionGate: { signInsPerAccount: 3, signInRefillPerSecond: 0 } });
+    t.after(() => env.close());
+    for (let i = 0; i < 3; i++) await connected(env.connect({ token: await mintToken() }));
+    const limited = await once(env.connect({ token: await mintToken() }), 'connect_error');
+    assert.equal(limited.data.code, 'RATE_LIMITED');
+    await connected(env.connect({ token: await mintToken({ sub: USERS.bob }) }));
+
+    const { ConnectionGate } = require('../meta/connectionGate');
+    let clock = 0;
+    const lines = [];
+    const gate = new ConnectionGate({ now: () => clock, log: { error: line => lines.push(line) },
+        failuresPerAddress: 20, failureRefillPerSecond: 0, globalFailures: 50, globalFailureRefillPerSecond: 0 });
+    // one address can only spend its own 20
+    for (let i = 0; i < 100; i++) {
+        if (gate.admit('203.0.113.7')) continue;
+        const ticket = gate.opened('203.0.113.7');
+        if (gate.mayTry(ticket)) gate.failed(ticket);
+        gate.closed(ticket);
+    }
+    assert.equal(gate.admit('203.0.113.7'), 'too many failed sign-ins');
+    assert.equal(gate.admit('198.51.100.1'), null, 'other addresses still get in');
+    // many addresses trip the valve, with [ALERT]
+    for (let i = 0; i < 40; i++) {
+        const ticket = gate.opened(`10.1.0.${i}`);
+        gate.failed(ticket);
+        gate.closed(ticket);
+    }
+    assert.equal(gate.admit('198.51.100.1'), 'server busy');
+    assert.ok(lines.some(line => line.includes('[ALERT]')));
+    // pending connections without sign-in are limited per address and in total
+    const pendingGate = new ConnectionGate({ now: () => clock, log: { error() {} }, maxPendingPerAddress: 2, maxPendingTotal: 3 });
+    pendingGate.opened('1.1.1.1');
+    pendingGate.opened('1.1.1.1');
+    assert.equal(pendingGate.admit('1.1.1.1'), 'too many connections');
+    pendingGate.opened('2.2.2.2');
+    assert.equal(pendingGate.admit('3.3.3.3'), 'server busy');
+    // IPv6 clients are grouped by /64, IPv4-mapped addresses as IPv4
+    const { addressKey } = require('../meta/connectionGate');
+    assert.equal(addressKey('2001:db8:1:2::9'), addressKey('2001:db8:1:2:ffff:1:2:3'));
+    assert.notEqual(addressKey('2001:db8:1:2::9'), addressKey('2001:db8:1:3::9'));
+    assert.equal(addressKey('::ffff:192.0.2.1'), '192.0.2.1');
 });
 
 test('CORS a origin: socket z cizího originu se odmítne; REST hlavičky jen pro povolený origin', async t => {
@@ -349,6 +426,49 @@ test('REST: zůstal jen /api/ping bez údajů o prostředí; odstraněné endpoi
         const text = await response.text();
         assert.ok(!text.includes('user_id') && !text.includes(USERS.alice), 'the request is not echoed back');
     }
+});
+
+test('REST: chyba uvnitř serveru = obecná 500 bez podrobností (L-5)', async () => {
+    const { createHttpApp } = require('../meta/http');
+    const lines = [];
+    const app = createHttpApp({
+        corsOrigins: [CLIENT_ORIGIN], log: { error: line => lines.push(line) },
+        extend: router => router.get('/boom', () => { throw new Error('relation "secret_table" does not exist'); })
+    });
+    const server = require('node:http').createServer(app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+        const response = await fetch(`http://127.0.0.1:${server.address().port}/boom`);
+        assert.equal(response.status, 500);
+        assert.deepEqual(await response.json(), { status: 'error', message: 'Internal server error' });
+        assert.ok(lines.some(line => line.includes('secret_table')), 'the detail goes to the log only');
+    } finally {
+        server.close();
+    }
+});
+
+test('pakety: neplatné názvy událostí se počítají jako zahlcení (L-1); paket nad 16 KB spojení ukončí (L-5)', async t => {
+    const env = await startServer();
+    t.after(() => env.close());
+    const client = env.connect({ token: await mintToken() });
+    await connected(client);
+    const dropped = once(client, 'disconnect', 5000);
+    // raw Socket.IO EVENT packets (type 2; engine.send adds the engine.io message
+    // type) with a numeric and an overlong event name
+    for (let i = 0; i < 150; i++) {
+        client.io.engine.send(`2${JSON.stringify([i % 2 ? 12345 : 'x'.repeat(65), {}])}`);
+    }
+    assert.match(await dropped, /io server disconnect|transport close/);
+    assert.ok(env.log.lines.some(line => /disconnected for flooding/.test(line)), 'the guard closed it, not the parser');
+
+    const small = env.connect({ token: await mintToken({ sub: USERS.bob }) });
+    await connected(small);
+    small.emit('chatMessage', { message: 'y'.repeat(15 * 1024) });
+    await wait(200);
+    assert.equal(small.connected, true, '15 KB is allowed');
+    const closed = once(small, 'disconnect', 5000);
+    small.emit('chatMessage', { message: 'y'.repeat(17 * 1024) });
+    assert.match(await closed, /transport close|transport error|io server disconnect/);
 });
 
 test('klientské gameStarted/gameEnded už nic nepřepínají; cancelSearch dostane searchCancelled', async t => {

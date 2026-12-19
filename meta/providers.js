@@ -59,7 +59,9 @@ function normalizeLoadout(raw, userId) {
 function createLoadoutProvider({ db, caps, legal, legacy, log = console }) {
     async function legalRefusal(userId, loadout) {
         const state = await caps.ensureKnown('legalAcceptances');
-        if (state === 'missing') return null;                  // LEGACY database: no gate
+        // LEGACY database (no 2.0 migrations at all): no gate. A 2.0 loadout without the
+        // acceptance table is not a state the migrations produce: refuse.
+        if (state === 'missing' && caps.state('matchLoadout') === 'missing') return null;
         if (state !== 'available') {
             // Fail closed: the table exists (or might) but cannot be read.
             log.error(`[meta] legal gate: legal_acceptances is ${state}; refusing the game start`);
@@ -75,11 +77,12 @@ function createLoadoutProvider({ db, caps, legal, legacy, log = console }) {
         let loadout;
         if (state === 'available') {
             loadout = normalizeLoadout(await db.rpc('get_match_loadout', { p_user_id: userId }), userId);
-        } else if (state === 'missing' || state === 'denied') {
-            // LEGACY: get_match_loadout is not deployed yet
+        } else if (state === 'missing') {
+            // LEGACY: get_match_loadout is not deployed (decided at start-up, capabilities.js)
             loadout = normalizeLoadout(await legacy.loadout(userId), userId);
         } else {
-            throw new ProviderError('database not reachable');
+            // unknown or denied: refuse rather than guess
+            throw new ProviderError(`get_match_loadout is ${state}`);
         }
         if (loadout.ok === false) return loadout;
         return (await legalRefusal(userId, loadout)) || loadout;

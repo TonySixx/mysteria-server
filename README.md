@@ -19,18 +19,53 @@ Proměnné prostředí (vzor bez hodnot je v `env_example.txt`; skutečné hodno
 |---|---|---|
 | `SUPABASE_URL` | ano | adresa projektu Supabase (https) |
 | `SUPABASE_SERVICE_KEY` | ano | klíč service_role, jen pro server |
-| `SUPABASE_JWT_SECRET` | jedna z dvojice | JWT secret projektu (min. 32 znaků) — ověření tokenů hráčů (HS256) |
-| `SUPABASE_JWKS_URL` | jedna z dvojice | `https://<projekt>.supabase.co/auth/v1/.well-known/jwks.json` — ověření tokenů podepsaných klíči projektu (ES256/RS256); lze nastavit obojí |
+| `SUPABASE_JWT_SECRET` | jedna z dvojice | JWT secret projektu (min. 32 znaků, bez mezer) — ověření tokenů hráčů (HS256) |
+| `SUPABASE_JWKS_URL` | jedna z dvojice | `https://<projekt>.supabase.co/auth/v1/.well-known/jwks.json` — ověření tokenů podepsaných klíči projektu (ES256/RS256); lze nastavit obojí (viz níže) |
 | `SUPABASE_JWT_ISSUER` | ne | očekávaný vydavatel tokenu, výchozí `<SUPABASE_URL>/auth/v1` |
-| `CORS_ORIGIN` | ne | povolené originy klienta, oddělené čárkou, přesně (`https://mysteria.vercel.app`) |
+| `CORS_ORIGIN` | ne | povolené originy klienta, oddělené čárkou, přesně (`https://mysteria.vercel.app`; žádné `*`) |
 | `MIN_CLIENT_VERSION` | ne | nejnižší verze klienta (např. `2.0.0`); prázdné = připojí se i klient 1.x |
 | `LEGAL_TERMS_VERSION` | ne | verze podmínek, kterou musí hráč přijmout; výchozí `1.0` = `TERMS_VERSION` klienta |
-| `TRUST_PROXY` | ne | počet proxy před serverem (Render: `1`) pro limit připojení z jedné adresy |
+| `TRUST_PROXY` | v produkci ano | počet proxy před serverem, které do `X-Forwarded-For` připisují adresu klienta (Render: `1`, viz Nasazení) |
 | `MATCH_QUEUE_DIR` | ne | složka pro výsledky čekající na zápis (výchozí `./.data`) |
+| `MATCH_QUEUE_MAX` | ne | nejvýš tolik výsledků ve frontě (výchozí `5000`); další jdou s `[ALERT]` do `failed-results.jsonl` |
 | `PORT`, `NODE_ENV` | ne | port (Render ho nastaví sám), `production` zapne HSTS |
 
-Bez ověřovacího klíče, s krátkým tajemstvím nebo s neplatnou hodnotou server nenastartuje a vypíše,
-která proměnná je špatně (nikdy ne její hodnotu). Záložní tajemství neexistuje.
+Bez ověřovacího klíče, s nepoužitelným tajemstvím, s prázdným nebo zástupným (`*`) `CORS_ORIGIN`, v produkci
+bez `TRUST_PROXY` nebo s jinou neplatnou hodnotou server nenastartuje a vypíše, která proměnná je špatně
+(nikdy ne její hodnotu). Záložní tajemství neexistuje.
+
+**Klíče tokenů.** Když je nastavené `SUPABASE_JWT_SECRET` i `SUPABASE_JWKS_URL`, platí oba: tokeny HS256 se
+ověří tajemstvím, ES256/RS256 klíči z JWKS. To je stav jen na dobu přechodu Supabase na asymetrické klíče;
+po přechodu (a po vypršení posledních tokenů HS256, nejvýš hodina) **`SUPABASE_JWT_SECRET` smažte**, jinak
+by kdokoli se starým tajemstvím dál vyráběl platné tokeny. Sada klíčů JWKS se obnovuje každých 10 minut;
+když endpoint nejde, slouží poslední dobrá sada (nejvýš 24 h, s `[ALERT]` v logu) a další pokus přijde
+s rostoucím odstupem. Bez jakékoli sady klíčů dostane klient `AUTH_UNAVAILABLE`, ne „neplatný token“.
+Token vydaný v budoucnu nebo platný déle než týden se odmítne i se správným podpisem.
+
+## Nasazení (Render)
+
+`render.yaml` nastavuje `NODE_ENV=production` a `TRUST_PROXY=1`; ostatní hodnoty se zadávají v dashboardu.
+
+**`TRUST_PROXY` ověřte při každém nasazení na novou platformu.** Server bere adresu klienta (pro limity
+připojení) z hlavičky `X-Forwarded-For`, a to položku `TRUST_PROXY`-tou zprava; položky vlevo od ní napsal
+klient a neplatí. Správná hodnota je počet proxy, které adresu do hlavičky *připisují*:
+
+- Render (jedna proxy, adresu připisuje): `1`.
+- Před Renderem ještě CDN, která adresu také připisuje (např. Cloudflare): `2`.
+- Klienti se připojují přímo, bez proxy: `0` (server pak v produkci zapíše `[ALERT]`, ať je to vědomá volba).
+
+Jak to ověřit: připojte se s vlastní hlavičkou `X-Forwarded-For: 203.0.113.1` a podívejte se do logu
+proxy / na hlavičku, kterou server dostane — musí být `203.0.113.1, <vaše skutečná adresa>`. Když proxy
+adresu nepřipisuje, `=1` by věřilo hodnotě od klienta (každý by si zvolil vlastní adresu a limit obešel);
+když je hodnota vyšší, než kolik proxy adresu připisuje (např. `=2` za jedinou proxy), stačí klientovi
+poslat dvě podvržené položky. Příliš nízká hodnota (`0` za proxy) naopak dá všem hráčům jednu společnou
+adresu.
+
+Limity připojení: z jedné adresy se počítají jen **neúspěšná** přihlášení (odmítnutý token, spojení bez
+přihlášení) a nejvýš 10 současných nepřihlášených spojení; úspěšná přihlášení se počítají na účet
+(10, pak 1 za 5 s). Globální pojistka (1000 nepřihlášených spojení, příliv neúspěšných přihlášení ze
+spousty adres) odmítne nová spojení všem a zapíše `[ALERT]`; z jedné adresy ji vyčerpat nejde.
+IPv6 adresy se počítají po sítích /64.
 
 ## Připojení klienta (Socket.IO)
 
@@ -53,11 +88,20 @@ která proměnná je špatně (nikdy ne její hodnotu). Záložní tajemství ne
 
 ## Zápis výsledků
 
-Výsledek každé hry zapisuje jen server, a to funkcí `record_match_result` (pravidla odměn, ranku a ochrany
-proti zneužití jsou v ní, server je neopakuje). Zápis je idempotentní podle id hry. Když databáze
-neodpovídá, výsledek se uloží do `MATCH_QUEUE_DIR/pending-results.json` a server ho zkouší zapsat znovu
-(i po restartu); hráč dostane `rewardEarned` s `delayed: true`, jakmile se to podaří. Chybu samotné funkce
-server neopakuje: výsledek zaloguje s `[ALERT]` a uloží do `failed-results.jsonl`.
+Výsledek každé hry zapisuje jen server: na migrované databázi funkcí `record_match_result` (pravidla odměn,
+ranku a ochrany proti zneužití jsou v ní, server je neopakuje), na databázi bez migrací 2.0 kódem LEGACY
+(níže). Zápis přes `record_match_result` je idempotentní podle id hry.
+
+Výsledek se zapíše do fronty `MATCH_QUEUE_DIR/pending-results.jsonl` (žurnál, každý zápis s fsync) **dřív**,
+než se pošle do databáze, a z fronty zmizí, až ho databáze přijme. Pád nebo SIGTERM uprostřed zápisu ho
+tedy neztratí; při SIGTERM server počká na rozběhnuté zápisy (nejvýš 10 s) a zbytek zůstane ve frontě
+na příští start. Když databáze neodpovídá, server výsledek zkouší zapsat znovu s rostoucím odstupem
+(i po restartu); hráč dostane `rewardEarned` s `delayed: true` a `gameId`, jakmile se to podaří (v jednom
+procesu nejvýš jednou na hru). Balíčky se ve frontě ukládají jako jména/id karet s počty (asi 1 KB na hru).
+Chybu samotné funkce (P0001, 22003, …) server neopakuje: výsledek zaloguje s `[ALERT]` a uloží do
+`failed-results.jsonl`; tam skončí s `[ALERT]` i výsledek, který se nepodaří zapsat 7 dní, a výsledky nad
+`MATCH_QUEUE_MAX`. Poškozený řádek fronty se při startu nahlásí `[ALERT]`, soubor se zkopíruje vedle
+a čitelné výsledky zůstanou.
 
 Na Renderu bez trvalého disku se fronta při novém nasazení ztratí; před vypnutím se server pokusí frontu
 vyprázdnit (SIGTERM).
@@ -65,9 +109,20 @@ vyprázdnit (SIGTERM).
 ## Přechod na 2.0 (LEGACY)
 
 Server sám zjistí, které funkce a tabulky 2.0 v databázi jsou (`get_match_loadout`, `record_match_result`,
-`legal_acceptances`, `legal_documents`), každou zvlášť, při startu a pak každých 10 minut. Dokud nejsou,
-používá kód označený LEGACY (`meta/legacy.js`: balíček a zápis výsledku po staru), který se při vydání
-2.0 smaže.
+`legal_acceptances`, `legal_documents`), každou zvlášť, při startu (server už přitom poslouchá; start
+čeká na odpovědi nejvýš 10 s) a pak každých 10 minut. Dokud nejsou, používá kód označený LEGACY
+(`meta/legacy.js`: balíček a zápis výsledku po staru), který se při vydání 2.0 smaže.
+
+LEGACY zapisuje bez idempotence, proto se zapíná opatrně, aby se žádná hra nezaplatila dvakrát:
+
+- „Funkce chybí“ server usoudí jen z prvních odpovědí procesu, a to až po třech shodných „nenalezeno“
+  (PGRST202/PGRST205). Jiná chyba nebo nečekaná odpověď znamená „nevím“: výsledky čekají ve frontě
+  a hry se nespustí.
+- Jakmile byla funkce v tomto procesu jednou dostupná, pozdější „nenalezeno“ (PostgREST zrovna načítá
+  schéma, vrácená migrace) LEGACY nezapne: server zapíše `[ALERT]`, výsledky čekají a LEGACY zůstane
+  vypnuté až do restartu. Totéž platí pro právní bránu — nikdy se neotevře sama od sebe.
+- Výsledek, který už jednou odešel do `record_match_result`, nikdy nepůjde přes LEGACY (ani po restartu);
+  když ho databáze nepřijme do 7 dní, skončí s `[ALERT]` ve `failed-results.jsonl`.
 
 ## Testy
 

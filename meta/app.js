@@ -16,19 +16,23 @@ const { createLegacyBackend } = require('./legacy');
 const { createLoadoutProvider, createProfileProvider, createCatalogProvider } = require('./providers');
 const { ResultQueue } = require('./resultQueue');
 const { MatchRecorder } = require('./recorder');
-const { rewardEarnedPayload } = require('./rewards');
+const { createLateRewardDelivery } = require('./rewards');
 const { SessionRegistry } = require('./sessions');
-const { createHandshake, attachTokenLifetime } = require('./socketAuth');
+const { createHandshake, attachTokenLifetime, handshakeError } = require('./socketAuth');
 const { attachPacketGuards } = require('./guards');
-const { KeyedLimiter } = require('./rateLimit');
+const { ConnectionGate } = require('./connectionGate');
 const { createHttpApp } = require('./http');
 const { readLastEventSeq } = require('../game/requests');
 
 const MAX_PACKET_BYTES = 16 * 1024;
 
-// Client address for the per-IP connection limit. Behind the hosting's proxy
-// (TRUST_PROXY = number of proxies in front of the server) it comes from
-// X-Forwarded-For, counted from the right so a client cannot choose it.
+// Refusals that cost the server nothing (no token check): not counted per address.
+const CHEAP_REFUSALS = new Set(['PROTOCOL_UNSUPPORTED', 'CLIENT_OUTDATED']);
+
+// Client address for the connection limits. Behind the hosting's proxy
+// (TRUST_PROXY = number of proxies in front of the server that append the address
+// they see to X-Forwarded-For) it is the entry TRUST_PROXY places from the right:
+// entries further left were written by the client and are not trusted.
 function clientAddress(req, trustProxy) {
     const direct = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : 'unknown';
     if (!trustProxy) return direct;
@@ -39,27 +43,21 @@ function clientAddress(req, trustProxy) {
 }
 
 // options: { config, supabase (service-role client), GameManagerClass, log, now,
-//            verifyToken, connectionLimit: { capacity, perSecond }, recorderOptions,
-//            tokenLifetime: { graceMs, busyRecheckMs } (all four for tests) }
+//            verifyToken, connectionGate (ConnectionGate limits), recorderOptions,
+//            capabilityOptions, startupProbeBudgetMs,
+//            tokenLifetime: { graceMs, busyRecheckMs } (all for tests) }
 function createGameServer(options) {
     const { config, supabase, log = console, now = Date.now } = options;
     const GameManagerClass = options.GameManagerClass || require('../GameManager');
 
     const db = createDb(supabase);
-    const caps = new Capabilities(db, { log });
+    const caps = new Capabilities(db, { log, ...(options.capabilityOptions || {}) });
     const legal = new LegalGate({ db, termsVersion: config.termsVersion, log });
     const legacy = createLegacyBackend({ db, log });
     const sessions = new SessionRegistry();
-    const queue = new ResultQueue({ dir: config.matchQueueDir, log });
+    const queue = new ResultQueue({ dir: config.matchQueueDir, log, maxEntries: config.maxQueuedResults });
 
-    // A queued result recorded later: tell the players who are still online.
-    const deliverLateRewards = (result, summary) => {
-        for (const [key, userId] of [['player1', result.player1], ['player2', result.player2]]) {
-            const payload = userId ? rewardEarnedPayload(summary, key) : null;
-            const socket = userId ? sessions.get(userId) : null;
-            if (payload && socket && socket.connected) socket.emit('rewardEarned', { ...payload, delayed: true });
-        }
-    };
+    const deliverLateRewards = createLateRewardDelivery({ sessions });
     const recorder = new MatchRecorder({
         db, caps, legacy, queue, log, onLateSummary: deliverLateRewards, ...(options.recorderOptions || {})
     });
@@ -71,38 +69,65 @@ function createGameServer(options) {
     };
 
     const verifyToken = options.verifyToken || createTokenVerifier({
-        jwtSecret: config.jwtSecret, jwksUrl: config.jwksUrl, issuer: config.jwtIssuer
+        jwtSecret: config.jwtSecret, jwksUrl: config.jwksUrl, issuer: config.jwtIssuer, log
     });
 
     const app = createHttpApp({ corsOrigins: config.corsOrigins, production: config.production, log });
     const httpServer = http.createServer(app);
 
     const allowedOrigins = new Set(config.corsOrigins);
-    const connectionLimiter = new KeyedLimiter({
-        capacity: options.connectionLimit?.capacity ?? 20,
-        refillPerSecond: options.connectionLimit?.perSecond ?? 0.5,
-        now
-    });
+    const gate = new ConnectionGate({ log, now, ...(options.connectionGate || {}) });
     const io = new Server(httpServer, {
         maxHttpBufferSize: MAX_PACKET_BYTES,
         connectTimeout: 10000,
         cors: { origin: [...allowedOrigins], methods: ['GET', 'POST'], credentials: false },
         // Every new engine.io connection (polling or websocket): browser origin must be
-        // on the allow-list, and one address may not open connections without limit.
+        // on the allow-list, and the connection gate must admit the address.
         allowRequest: (req, callback) => {
             const origin = req.headers.origin;
             if (origin && !allowedOrigins.has(origin)) return callback('origin not allowed', false);
-            if (!connectionLimiter.take(clientAddress(req, config.trustProxy))) return callback('too many connections', false);
+            req.metaAddress = clientAddress(req, config.trustProxy);
+            const refusal = gate.admit(req.metaAddress);
+            if (refusal) return callback(refusal, false);
             return callback(null, true);
         }
     });
+    const ticketOf = conn => {
+        if (!conn.metaTicket) {
+            const ticket = gate.opened(conn.request?.metaAddress ?? clientAddress(conn.request || {}, config.trustProxy));
+            conn.metaTicket = ticket;
+            conn.once('close', () => gate.closed(ticket));
+        }
+        return conn.metaTicket;
+    };
+    io.engine.on('connection', conn => ticketOf(conn));
 
     const gameManager = new GameManagerClass(io, {
         ...providers,
         matchRecorder: recorder,
         protocolVersionOf: socket => socket.protocolVersion ?? 1
     });
-    io.use(createHandshake({ verifyToken, minClientVersion: config.minClientVersion, now }));
+    const handshake = createHandshake({ verifyToken, minClientVersion: config.minClientVersion, now });
+    io.use((socket, next) => {
+        const ticket = ticketOf(socket.conn);
+        if (!gate.mayTry(ticket)) {
+            ticket.refused = true;
+            return next(handshakeError('RATE_LIMITED', 'Too many failed sign-ins from this network. Try again in a minute.'));
+        }
+        return handshake(socket, error => {
+            if (error) {
+                if (CHEAP_REFUSALS.has(error.data?.code)) ticket.refused = true;
+                else gate.failed(ticket);
+                return next(error);
+            }
+            if (!gate.maySignIn(socket.userId)) {
+                gate.failed(ticket);
+                return next(handshakeError('RATE_LIMITED', 'Too many sign-ins for this account. Try again in a minute.'));
+            }
+            gate.signedIn(ticket);
+            return next();
+        });
+    });
 
     io.on('connection', socket => {
         // One account = one live socket: the newest connection takes over at once.
@@ -164,17 +189,14 @@ function createGameServer(options) {
 
     let listening = false;
 
+    // Listens first (the platform's health check sees the server at once), then
+    // settles the database capabilities within a bounded time. Until they are known,
+    // game starts are refused and results are queued, never guessed.
     async function start(port = config.port) {
-        await caps.refresh();
-        for (let attempt = 1; caps.anyUnknown() && attempt < 3; attempt++) {
-            await new Promise(resolve => setTimeout(resolve, 2000 * attempt));
-            await caps.refresh();
+        if (config.production && !config.trustProxy) {
+            log.error('[ALERT] [meta] TRUST_PROXY=0 in production: every client behind the hosting proxy shares one '
+                + 'address for the connection limits. Set TRUST_PROXY (README, Nasazení).');
         }
-        log.info(`[meta] database capabilities at start-up: ${JSON.stringify(caps.snapshot())}`);
-        if (caps.has('legalDocuments')) {
-            await legal.checkDocuments().catch(error => log.error(`[meta] legal document check failed: ${error.message}`));
-        }
-        caps.start();
         recorder.start();
         await new Promise((resolve, reject) => {
             httpServer.once('error', reject);
@@ -184,6 +206,12 @@ function createGameServer(options) {
             });
         });
         listening = true;
+        await caps.settle({ budgetMs: options.startupProbeBudgetMs ?? 10000 });
+        log.info(`[meta] database capabilities at start-up: ${JSON.stringify(caps.snapshot())}`);
+        if (caps.has('legalDocuments')) {
+            await legal.checkDocuments().catch(error => log.error(`[meta] legal document check failed: ${error.message}`));
+        }
+        caps.start();
         return httpServer.address();
     }
 
@@ -197,7 +225,7 @@ function createGameServer(options) {
         listening = false;
     }
 
-    return { app, httpServer, io, gameManager, db, caps, legal, recorder, sessions, providers, start, stop };
+    return { app, httpServer, io, gameManager, db, caps, legal, recorder, sessions, providers, gate, start, stop };
 }
 
 module.exports = { createGameServer, clientAddress };

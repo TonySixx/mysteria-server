@@ -28,4 +28,27 @@ function rewardEarnedPayload(summary, key) {
     return payload;
 }
 
-module.exports = { rewardEarnedPayload, rewardMessage };
+// A queued result recorded later: tells the players who are still online, at most
+// once per game in this process. The payload carries gameId, so a client can also
+// ignore a repeat after a server restart (the database then answers duplicate: true).
+// sessions: { get(userId) -> socket | null }
+function createLateRewardDelivery({ sessions, memory = 2000 }) {
+    const delivered = new Set();
+    return function deliverLateRewards(result, summary) {
+        if (!result || delivered.has(result.gameId)) return 0;
+        delivered.add(result.gameId);
+        if (delivered.size > memory) delivered.delete(delivered.values().next().value);
+        let sent = 0;
+        for (const [key, userId] of [['player1', result.player1], ['player2', result.player2]]) {
+            const payload = userId ? rewardEarnedPayload(summary, key) : null;
+            const socket = userId ? sessions.get(userId) : null;
+            if (payload && socket && socket.connected) {
+                socket.emit('rewardEarned', { ...payload, gameId: result.gameId, delayed: true });
+                sent += 1;
+            }
+        }
+        return sent;
+    };
+}
+
+module.exports = { rewardEarnedPayload, rewardMessage, createLateRewardDelivery };

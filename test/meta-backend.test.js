@@ -16,7 +16,7 @@ const { LegalGate } = require('../meta/legal');
 const { createLoadoutProvider, createProfileProvider, normalizeLoadout } = require('../meta/providers');
 const { createLegacyBackend, deckProblem } = require('../meta/legacy');
 const { ResultQueue } = require('../meta/resultQueue');
-const { MatchRecorder, validateResult, toRpcArgs } = require('../meta/recorder');
+const { MatchRecorder, validateResult, toRpcArgs, plainResult } = require('../meta/recorder');
 const { rewardEarnedPayload } = require('../meta/rewards');
 const {
     USERS, ok, pgError, networkError, createFakeSupabase, filterValue, silentLog
@@ -97,8 +97,8 @@ async function backend(handlers, { recorderOptions = {}, dir = tmpDir() } = {}) 
     const log = silentLog();
     const client = createFakeSupabase(handlers);
     const db = createDb(client, { timeoutMs: 500 });
-    const caps = new Capabilities(db, { log });
-    await caps.refresh();
+    const caps = new Capabilities(db, { log, confirmRetryMs: 1 });
+    await caps.settle({ budgetMs: 500 });
     const legal = new LegalGate({ db, termsVersion: '1.0', log });
     const legacy = createLegacyBackend({ db, log });
     const queue = new ResultQueue({ dir, log });
@@ -153,6 +153,8 @@ test('detekce schopností: každá funkce/tabulka zvlášť; živá DB bez migra
 
     const live = await backend({ tables: {} });
     assert.deepEqual(Object.values(live.caps.snapshot()), ['missing', 'missing', 'missing', 'missing']);
+    // 'missing' only after repeated "not found" answers (SECURITY review M-1)
+    assert.ok(live.client.calls.filter(call => call.name === 'get_match_loadout').length >= 3);
 
     const partial = await backend({ ...v2Handlers(), rpc: { get_match_loadout: v2Handlers().rpc.get_match_loadout } });
     assert.equal(partial.caps.state('matchLoadout'), 'available');
@@ -163,7 +165,7 @@ test('detekce schopností: každá funkce/tabulka zvlášť; živá DB bez migra
 
     const down = createFakeSupabase({ rpc: { get_match_loadout: networkError, record_match_result: networkError },
         tables: { legal_acceptances: networkError, legal_documents: networkError } });
-    const caps = new Capabilities(createDb(down), { log: silentLog() });
+    const caps = new Capabilities(createDb(down), { log: silentLog(), confirmRetryMs: 1 });
     await caps.refresh();
     assert.equal(caps.anyUnknown(), true);
     assert.equal(caps.state('legalAcceptances'), 'unknown');
@@ -221,6 +223,13 @@ test('právní brána: nečitelná tabulka = hra se nespustí (fail closed); ži
     const loadout = await legacyDb.loadouts.get(USERS.alice);
     assert.equal(loadout.ok, true);
     assert.equal(loadout.legal, null);
+
+    // denied get_match_loadout is not LEGACY: the game start is refused (review R9)
+    const deniedLoadout = v2Handlers();
+    deniedLoadout.rpc.get_match_loadout = async () => pgError('42501', 'permission denied for function', 401);
+    const deniedEnv = await backend(deniedLoadout);
+    assert.equal(deniedEnv.caps.state('matchLoadout'), 'denied');
+    await assert.rejects(deniedEnv.loadouts.get(USERS.alice), error => /denied/.test(error.detail));
 });
 
 // ---- recorder ----------------------------------------------------------------------------
@@ -229,7 +238,8 @@ test('výsledek: předá se 1:1 do record_match_result a klient dostane souhrn',
     const summary = await env.recorder.record(pvpResult());
     assert.equal(summary.gameId, 'game-1');
     const call = env.client.calls.filter(c => c.name === 'record_match_result').pop();
-    assert.deepEqual(call.args, toRpcArgs(pvpResult()));
+    assert.deepEqual(call.args, toRpcArgs(plainResult(pvpResult())));
+    assert.deepEqual(call.args.p_player1_deck, [{ cardId: 1, quantity: 1 }, { cardId: 2, quantity: 1 }]);
     assert.deepEqual(Object.keys(call.args).sort(), ['p_ai_difficulty', 'p_duration_seconds', 'p_end_reason', 'p_game_id',
         'p_mode', 'p_outcome', 'p_player1', 'p_player1_deck', 'p_player2', 'p_player2_deck', 'p_turns'].sort());
     const payload = rewardEarnedPayload(summary, 'player1');
@@ -262,8 +272,8 @@ test('výsledek: DB nedostupná -> fronta na disku -> po návratu DB se zapíše
     const summary = await env.recorder.record(pvpResult({ gameId: 'game-down' }));
     assert.equal(summary, null, 'no rewardEarned from GameManager');
     assert.equal(env.recorder.pendingCount(), 1);
-    const onDisk = JSON.parse(fs.readFileSync(path.join(env.dir, 'pending-results.json'), 'utf8'));
-    assert.equal(onDisk[0].result.gameId, 'game-down');
+    const onDisk = fs.readFileSync(path.join(env.dir, 'pending-results.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(onDisk.filter(line => line.op === 'put').pop().entry.result.gameId, 'game-down');
 
     await until(() => env.late.length === 1);
     assert.equal(env.late[0].summary.gameId, 'game-down');

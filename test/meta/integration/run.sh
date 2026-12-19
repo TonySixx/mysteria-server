@@ -14,7 +14,8 @@
 #        legacy  — before any 2.0 migration (the server's LEGACY path)
 #        v2      — after a10..a60 + a70, each applied twice (editor style)
 #        release — after b10, b20, b30 each applied twice
-#      including a database outage (the database container is stopped and started).
+#      including a database outage (the database container is stopped and started;
+#      PostgREST is restarted once postgres accepts connections again).
 #   4. Checks b30 on its own: refuses to run on a hand-edited card (nothing
 #      changes), runs twice, verification grid, ROLLBACK block restores 1.x values.
 #
@@ -102,12 +103,15 @@ su_sql "select test.legacy_player('ItAlice', 'ItAlice', '40 days'), test.legacy_
 su_sql "ALTER ROLE authenticator PASSWORD '$DB_PASSWORD'"
 echo "  cards: $(su_sql 'select count(*) from public.cards')"
 
-docker run -d --name "$REST" --network "$NET" -p "127.0.0.1::$REST_INNER_PORT" \
+# A fixed host port (chosen free here, never 3000), so the outage test can restart
+# PostgREST on the same address instead of waiting for its reconnect back-off.
+REST_PORT="$(node -e "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>process.stdout.write(String(p)))})")"
+[ "$REST_PORT" != "3000" ] || { echo "refusing port 3000"; exit 2; }
+docker run -d --name "$REST" --network "$NET" -p "127.0.0.1:$REST_PORT:$REST_INNER_PORT" \
   -e PGRST_DB_URI="postgres://authenticator:$DB_PASSWORD@db:5432/postgres" \
   -e PGRST_DB_SCHEMAS=public -e PGRST_DB_ANON_ROLE=anon -e PGRST_JWT_SECRET="$JWT_SECRET" \
   -e PGRST_SERVER_PORT="$REST_INNER_PORT" -e PGRST_DB_POOL=5 \
   "$REST_IMAGE" >/dev/null
-REST_PORT="$(docker port "$REST" "$REST_INNER_PORT/tcp" | head -n1 | sed -E 's/.*:([0-9]+)$/\1/')"
 REST_URL="http://127.0.0.1:$REST_PORT"
 echo "== PostgREST at $REST_URL"
 
@@ -115,7 +119,7 @@ reload_rest() { su_sql "NOTIFY pgrst, 'reload schema'" >/dev/null; sleep 2; }
 
 run_phase() {
   echo; echo "== node integration tests: $1"
-  (cd "$SERVER" && IT_PHASE="$1" IT_REST_URL="$REST_URL" IT_JWT_SECRET="$JWT_SECRET" IT_PG_CONTAINER="$PG" \
+  (cd "$SERVER" && IT_PHASE="$1" IT_REST_URL="$REST_URL" IT_JWT_SECRET="$JWT_SECRET" IT_PG_CONTAINER="$PG" IT_REST_CONTAINER="$REST" \
      IT_EXCLUDED_RULES="${IT_EXCLUDED_RULES:-}" node --test --test-concurrency=1 test/meta/integration/integration.test.js)
 }
 

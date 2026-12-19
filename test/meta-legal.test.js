@@ -76,7 +76,9 @@ async function startServer(db) {
         SUPABASE_URL: 'http://127.0.0.1:54321', SUPABASE_SERVICE_KEY: 'service', SUPABASE_JWT_SECRET: SECRET,
         CORS_ORIGIN: 'http://localhost:5173', MATCH_QUEUE_DIR: dir
     });
-    const server = createGameServer({ config, supabase: fakeDatabase(db), log: silentLog() });
+    const server = createGameServer({
+        config, supabase: fakeDatabase(db), log: silentLog(), capabilityOptions: { confirmRetryMs: 1 }, startupProbeBudgetMs: 2000
+    });
     const { port } = await server.start(0);
     const clients = [];
     return {

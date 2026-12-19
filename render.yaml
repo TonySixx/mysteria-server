@@ -25,7 +25,10 @@ services:
         sync: false
       - key: LEGAL_TERMS_VERSION
         sync: false
+      # Render's proxy appends the client address to X-Forwarded-For (README, "Nasazení")
       - key: TRUST_PROXY
-        sync: false
+        value: "1"
       - key: MATCH_QUEUE_DIR
+        sync: false
+      - key: MATCH_QUEUE_MAX
         sync: false
