@@ -30,13 +30,27 @@
 --      database functions and by the game server's result recording.
 --   5. Functions: get_my_card_backs, buy_card_back, equip_card_back (for the 2.0
 --      client) and internal helpers for granting, unlock checks and the pack drop.
+--      Players can call get_my_card_backs (read-only) from now on; buying and
+--      equipping open only with the lock-down migration b20 at the 2.0 release.
+--      Until then the 1.x write permissions are still open, and a player could
+--      combine them with these functions to collect card backs that are meant
+--      to be earned.
+--   6. The unlock rules in the catalogue are checked by the database: a typo in
+--      a later UPDATE of a price, chance or count is refused instead of breaking
+--      every pack purchase or match result.
 --
 -- WHAT THE OLD CLIENT / 1.x SERVER NOTICE
 --   Nothing. (profiles gets one more column with a default; "select *" just
 --   returns it.)
+--
+-- IF SOMETHING FAILS
+--   One transaction: an error changes nothing. If it stops with "canceling
+--   statement due to lock timeout", nothing changed - run it again a minute later.
 -- =============================================================================
 
 BEGIN;
+SET LOCAL lock_timeout = '5s';        -- never queue behind a busy table for long
+SET LOCAL statement_timeout = '60s';
 
 -- -----------------------------------------------------------------------------
 -- 1. Catalogue
@@ -56,6 +70,58 @@ CREATE TABLE IF NOT EXISTS public.card_backs (
 );
 COMMENT ON TABLE public.card_backs IS
     'Mysteria 2.0 card back catalogue. Read-only for clients; tune prices/rules here.';
+
+-- The shape every unlock_rule must have (checked on every INSERT/UPDATE):
+--   default    {"type": "default"}
+--   gold       {"type": "gold"}                       (the price is price_gold)
+--   challenge  {"type": "challenge_claims", "reset_period": "daily" | "weekly" | "any", "count": <whole number >= 1>}
+--   milestone  {"type": "hard_ai_wins", "count": <whole number >= 1>}
+--   pack_drop  {"type": "pack_drop", "chance_by_pack": {"<pack id>": <0..1>, ...}, "pity_gold": <whole number >= 1> | null}
+CREATE OR REPLACE FUNCTION public._card_back_rule_ok(p_type text, p_rule jsonb)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+SET search_path = ''
+AS $fn$
+    SELECT COALESCE(CASE p_type
+        WHEN 'default' THEN p_rule ->> 'type' = 'default'
+        WHEN 'gold'    THEN p_rule ->> 'type' = 'gold'
+        WHEN 'challenge' THEN
+            p_rule ->> 'type' = 'challenge_claims'
+            AND COALESCE(p_rule ->> 'reset_period', 'any') IN ('daily', 'weekly', 'any')
+            AND jsonb_typeof(p_rule -> 'count') = 'number'
+            AND (p_rule ->> 'count') ~ '^[1-9][0-9]{0,8}$'
+        WHEN 'milestone' THEN
+            p_rule ->> 'type' = 'hard_ai_wins'
+            AND jsonb_typeof(p_rule -> 'count') = 'number'
+            AND (p_rule ->> 'count') ~ '^[1-9][0-9]{0,8}$'
+        WHEN 'pack_drop' THEN
+            p_rule ->> 'type' = 'pack_drop'
+            AND jsonb_typeof(p_rule -> 'chance_by_pack') = 'object'
+            AND NOT EXISTS (SELECT 1 FROM jsonb_each(p_rule -> 'chance_by_pack') e
+                            WHERE e.key !~ '^[1-9][0-9]{0,8}$'
+                               OR CASE WHEN jsonb_typeof(e.value) = 'number'
+                                       THEN (e.value)::numeric NOT BETWEEN 0 AND 1
+                                       ELSE true END)
+            AND (jsonb_typeof(p_rule -> 'pity_gold') IS NULL
+                 OR jsonb_typeof(p_rule -> 'pity_gold') = 'null'
+                 OR (jsonb_typeof(p_rule -> 'pity_gold') = 'number'
+                     AND (p_rule ->> 'pity_gold') ~ '^[1-9][0-9]{0,8}$'))
+        ELSE false
+    END, false)
+$fn$;
+REVOKE ALL ON FUNCTION public._card_back_rule_ok(text, jsonb) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._card_back_rule_ok(text, jsonb) TO service_role;
+
+DO $c$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                   WHERE conrelid = 'public.card_backs'::regclass AND conname = 'card_backs_unlock_rule_shape') THEN
+        ALTER TABLE public.card_backs ADD CONSTRAINT card_backs_unlock_rule_shape
+            CHECK (public._card_back_rule_ok(unlock_type, unlock_rule));
+    END IF;
+END
+$c$;
 
 -- Seed / update (the migration is the source of truth for these rows).
 INSERT INTO public.card_backs AS b (id, slug, name, rarity, unlock_type, price_gold, unlock_rule, description, sort_order)
@@ -175,6 +241,28 @@ SET search_path = ''
 AS $fn$
     SELECT jsonb_build_object('id', b.id, 'slug', b.slug, 'name', b.name, 'rarity', b.rarity)
     FROM public.card_backs b WHERE b.id = p_id
+$fn$;
+
+-- The back a player really shows: the equipped one if it is the default back or
+-- owned, otherwise the default back. (Before b20 the 1.x profile write permission
+-- lets a player set profiles.card_back_id to anything; b20 resets those, and every
+-- reader below uses this function anyway.)
+CREATE OR REPLACE FUNCTION public._effective_card_back_id(p_player uuid)
+RETURNS smallint
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+    SELECT COALESCE(
+        (SELECT p.card_back_id FROM public.profiles p
+          WHERE p.id = p_player
+            AND (EXISTS (SELECT 1 FROM public.card_backs b
+                         WHERE b.id = p.card_back_id AND b.unlock_type = 'default')
+                 OR EXISTS (SELECT 1 FROM public.player_card_backs o
+                            WHERE o.player_id = p.id AND o.card_back_id = p.card_back_id))),
+        (SELECT b.id FROM public.card_backs b WHERE b.unlock_type = 'default' ORDER BY b.sort_order, b.id LIMIT 1),
+        1::smallint)
 $fn$;
 
 -- Grants a back; true if it is new for the player, false if already owned.
@@ -306,13 +394,12 @@ AS $fn$
 DECLARE
     v_uid  uuid := public._require_uid();
     v_prog public.player_progress%ROWTYPE;
-    v_eq   smallint;
+    v_eq   smallint := public._effective_card_back_id(v_uid);
 BEGIN
     SELECT * INTO v_prog FROM public.player_progress pp WHERE pp.player_id = v_uid;
-    SELECT p.card_back_id INTO v_eq FROM public.profiles p WHERE p.id = v_uid;
 
     RETURN jsonb_build_object(
-        'equippedId', COALESCE(v_eq, 1),
+        'equippedId', v_eq,
         'backs', COALESCE((
             SELECT jsonb_agg(jsonb_build_object(
                        'id', b.id, 'slug', b.slug, 'name', b.name, 'rarity', b.rarity,
@@ -406,6 +493,7 @@ $fn$;
 -- Function privileges
 -- -----------------------------------------------------------------------------
 REVOKE ALL ON FUNCTION public._card_back_json(integer)                       FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public._effective_card_back_id(uuid)                  FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public._grant_card_back(uuid, integer, text)          FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public._evaluate_card_back_unlocks(uuid)              FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public._roll_pack_card_back(uuid, integer, integer)   FROM PUBLIC, anon, authenticated, service_role;
@@ -413,8 +501,7 @@ REVOKE ALL ON FUNCTION public.get_my_card_backs()                            FRO
 REVOKE ALL ON FUNCTION public.buy_card_back(integer)                         FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public.equip_card_back(integer)                       FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.get_my_card_backs()     TO authenticated;
-GRANT EXECUTE ON FUNCTION public.buy_card_back(integer)  TO authenticated;
-GRANT EXECUTE ON FUNCTION public.equip_card_back(integer) TO authenticated;
+-- buy_card_back / equip_card_back: granted to players by b20 (2.0 release), not here.
 
 COMMIT;
 
@@ -449,11 +536,19 @@ SELECT 'clients may read the catalogue but write nothing',
        AND NOT has_table_privilege('authenticated', 'public.player_progress', 'INSERT,UPDATE,DELETE,TRUNCATE')
        AND NOT has_table_privilege('anon', 'public.player_card_backs', 'SELECT'), NULL
 UNION ALL
-SELECT 'RPCs: authenticated only; helpers: nobody',
-       has_function_privilege('authenticated', 'public.buy_card_back(integer)', 'EXECUTE')
+SELECT 'players: get_my_card_backs only; buy/equip closed until b20; helpers: nobody',
+       has_function_privilege('authenticated', 'public.get_my_card_backs()', 'EXECUTE')
+       AND NOT has_function_privilege('anon', 'public.get_my_card_backs()', 'EXECUTE')
+       AND NOT has_function_privilege('authenticated', 'public.buy_card_back(integer)', 'EXECUTE')
+       AND NOT has_function_privilege('authenticated', 'public.equip_card_back(integer)', 'EXECUTE')
        AND NOT has_function_privilege('anon', 'public.buy_card_back(integer)', 'EXECUTE')
        AND NOT has_function_privilege('authenticated', 'public._grant_card_back(uuid,integer,text)', 'EXECUTE')
-       AND NOT has_function_privilege('service_role', 'public._roll_pack_card_back(uuid,integer,integer)', 'EXECUTE'), NULL;
+       AND NOT has_function_privilege('authenticated', 'public._effective_card_back_id(uuid)', 'EXECUTE')
+       AND NOT has_function_privilege('service_role', 'public._roll_pack_card_back(uuid,integer,integer)', 'EXECUTE'), NULL
+UNION ALL
+SELECT 'unlock rules are checked by the database',
+       EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.card_backs'::regclass
+               AND conname = 'card_backs_unlock_rule_shape' AND convalidated), NULL;
 
 
 -- =============================================================================
@@ -466,9 +561,11 @@ SELECT 'RPCs: authenticated only; helpers: nobody',
 -- DROP FUNCTION IF EXISTS public._roll_pack_card_back(uuid, integer, integer);
 -- DROP FUNCTION IF EXISTS public._evaluate_card_back_unlocks(uuid);
 -- DROP FUNCTION IF EXISTS public._grant_card_back(uuid, integer, text);
+-- DROP FUNCTION IF EXISTS public._effective_card_back_id(uuid);
 -- DROP FUNCTION IF EXISTS public._card_back_json(integer);
 -- DROP TABLE IF EXISTS public.player_progress;
 -- ALTER TABLE public.profiles DROP COLUMN IF EXISTS card_back_id;
 -- DROP TABLE IF EXISTS public.player_card_backs;
 -- DROP TABLE IF EXISTS public.card_backs;
+-- DROP FUNCTION IF EXISTS public._card_back_rule_ok(text, jsonb);
 -- COMMIT;

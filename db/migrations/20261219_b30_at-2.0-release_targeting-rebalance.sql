@@ -133,6 +133,7 @@ DECLARE
     v_now    text;
     v_ok     boolean;
     v_count  integer := 0;
+    v_rows   integer;
 BEGIN
     -- 1. Find every row by name and check its id.
     FOR r IN SELECT DISTINCT tbl, name, expected_id FROM _b30_changes ORDER BY tbl, name LOOP
@@ -172,7 +173,8 @@ BEGIN
         EXECUTE format('UPDATE public.%I SET %I = CAST($1 AS %s) WHERE id = $2 AND %I::text IS DISTINCT FROM $1',
                        r.tbl, r.field, r.field_type, r.field)
             USING r.new_value, r.row_id;
-        IF FOUND THEN v_count := v_count + 1; END IF;
+        GET DIAGNOSTICS v_rows = ROW_COUNT;   -- (EXECUTE does not set FOUND)
+        v_count := v_count + v_rows;
     END LOOP;
     RAISE NOTICE 'b30: % field(s) changed (0 = already applied)', v_count;
 END

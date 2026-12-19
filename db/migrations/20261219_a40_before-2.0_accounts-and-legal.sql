@@ -34,9 +34,17 @@
 --
 -- WHAT THE OLD CLIENT / 1.x SERVER NOTICE
 --   Nothing. Old sign-ups run exactly as today.
+--
+-- IF SOMETHING FAILS
+--   One transaction: an error changes nothing. If it stops with "canceling
+--   statement due to lock timeout", nothing changed - run it again a minute later.
+--   A WARNING "no permission for a trigger on auth.users" is not a failure: the
+--   file completes and ensure_my_profile does that job (see point 3).
 -- =============================================================================
 
 BEGIN;
+SET LOCAL lock_timeout = '5s';        -- never queue behind a busy table for long
+SET LOCAL statement_timeout = '60s';
 
 -- -----------------------------------------------------------------------------
 -- 1. Legal document versions
@@ -235,7 +243,7 @@ AS $fn$
         'profile', jsonb_build_object(
             'id', p.id, 'username', p.username, 'rank', p.rank,
             'totalGames', p.total_games, 'wins', p.wins, 'losses', p.losses, 'draws', p.draws,
-            'heroId', p.hero_id, 'cardBackId', p.card_back_id, 'createdAt', p.created_at),
+            'heroId', p.hero_id, 'cardBackId', public._effective_card_back_id(p.id), 'createdAt', p.created_at),
         'gold', COALESCE((SELECT pc.gold_amount FROM public.player_currency pc WHERE pc.player_id = p.id), 0),
         'legal', public._legal_status(p.id))
     FROM public.profiles p
@@ -321,12 +329,15 @@ BEGIN
     v_created := public._create_profile(v_uid, v_meta ->> 'username') IS NOT NULL;
 
     -- Mirror an acceptance the client stored in the login metadata (registration or
-    -- the login prompt). The database row gets the server time.
+    -- the login prompt). The database row gets the server time. Where it happened
+    -- is decided here, never taken from the metadata (the user can edit it): an
+    -- acceptance mirrored while this very call creates the profile belongs to the
+    -- registration, any later one to the login prompt.
     v_legal := v_meta -> 'legal';
     IF jsonb_typeof(v_legal) = 'object' THEN
         PERFORM public._record_acceptance(v_uid, v_legal ->> 'terms_version', v_legal ->> 'privacy_version',
                                           COALESCE((v_legal -> 'age_confirmed') = 'true'::jsonb, false),
-                                          COALESCE(v_legal ->> 'source', 'login_prompt'), false);
+                                          CASE WHEN v_created THEN 'registration' ELSE 'login_prompt' END, false);
     END IF;
 
     v_account := public._account_json(v_uid);
@@ -458,9 +469,12 @@ SELECT 'current legal versions: terms 1.0, privacy 1.0' AS "check",
         FROM public.legal_documents WHERE is_current) = 'privacy 1.0, terms 1.0' AS ok,
        NULL AS detail
 UNION ALL
-SELECT 'sign-up trigger on auth.users installed (if false: ensure_my_profile creates profiles at first sign-in)',
-       EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'on_auth_user_created'
-               AND tgrelid = 'auth.users'::regclass AND tgenabled <> 'D'), NULL
+SELECT 'sign-up trigger on auth.users (info; either way is fine)',
+       true,
+       CASE WHEN EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'on_auth_user_created'
+                         AND tgrelid = 'auth.users'::regclass AND tgenabled <> 'D')
+            THEN 'installed'
+            ELSE 'NOT installed: ensure_my_profile creates the profile at the first 2.0 sign-in instead' END
 UNION ALL
 SELECT 'acceptances: own read only, no client writes',
        has_table_privilege('authenticated', 'public.legal_acceptances', 'SELECT')

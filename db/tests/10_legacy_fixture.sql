@@ -63,6 +63,8 @@ SELECT test.legacy_player('U_merlin_old', 'merlin',  '85 days');
 SELECT test.legacy_player('U_merlin_new', 'Merlin',  '84 days');
 SELECT test.legacy_player('U_ai',       'Ignis',     '83 days');
 SELECT test.legacy_player('U_long',     'a_very_long_username_beyond_limit', '82 days');
+SELECT test.legacy_player('U_admin1',   'Admin1',    '81 days');   -- reserved word + digit
+SELECT test.legacy_player('U_badminton', 'Badminton', '80 days');  -- contains "admin", allowed
 
 -- an economy outlier and a failed 1.x sign-up (login without profile)
 SELECT test.legacy_player('Rich', 'Rich', '500 days');
@@ -73,8 +75,8 @@ SELECT test.new_login('Ghost', '{"username": "Ghost"}', now() - interval '60 day
 INSERT INTO public.game_history (player_id, opponent_id, winner_id, game_duration, player_deck, opponent_deck)
 VALUES (test.u('Alice'), test.u('Bob'), test.u('Alice'), '312 seconds', '[]', '[]');
 
-SELECT test.check('fixture: players without any deck = Bob, Eve and the 9 username players + Rich',
-                  (SELECT count(*) FROM public.profiles p WHERE NOT EXISTS (SELECT 1 FROM public.decks d WHERE d.user_id = p.id)) = 12);
+SELECT test.check('fixture: players without any deck = Bob, Eve and the 11 username players + Rich',
+                  (SELECT count(*) FROM public.profiles p WHERE NOT EXISTS (SELECT 1 FROM public.decks d WHERE d.user_id = p.id)) = 14);
 SELECT test.check('fixture: players with decks but none active = Carol, Dave',
                   (SELECT count(*) FROM public.profiles p WHERE EXISTS (SELECT 1 FROM public.decks d WHERE d.user_id = p.id)
                      AND NOT EXISTS (SELECT 1 FROM public.decks d WHERE d.user_id = p.id AND d.is_active)) = 2);
