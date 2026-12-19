@@ -1984,6 +1984,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
 
         case 'Mirror Entity':
             if (aimed) {
+                announce();
                 const randomUnit = aimed.unit;
                 card.attack = randomUnit.attack;
                 card.health = randomUnit.health;

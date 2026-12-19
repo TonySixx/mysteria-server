@@ -130,3 +130,41 @@ test('Míchání je rovnoměrné a nic neztratí', () => {
     for (const count of counts) assert.ok(Math.abs(count - 5000) < 400, `nerovnoměrné: ${counts}`);
     assert.deepEqual(shuffle([1, 2, 3]).sort(), [1, 2, 3]);
 });
+
+test('Mirror Entity nenabídne cíl se stejnými hodnotami a spuštění ohlásí událostí triggered', () => {
+    const { EventLog } = require('../game/events');
+    const { cardTargeting, targetingHint } = require('../game/targeting');
+    const { legacyTarget } = require('../game/legacyTargeting');
+    // Assassin Scout 3/3 = stejné hodnoty jako Mirror Entity, Stone Guardian 2/5 ne
+    const state = createState({ hand: ['Mirror Entity'], mana: 5 }, { field: ['Assassin Scout', 'Stone Guardian'] });
+    state.eventLog = new EventLog();
+    const [scout, guardian] = state.players[1].field;
+    const hint = targetingHint(state, 0, cardTargeting(state.players[0].hand[0]));
+    assert.deepEqual(hint.validTargets, [{ kind: 'unit', owner: 'opponent', instanceId: guardian.instanceId }]);
+    assert.equal(legacyTarget(state, 0, 0).instanceId, guardian.instanceId);
+    const refused = playCardCommon(state, 0, 0, { kind: 'unit', owner: 'opponent', instanceId: scout.instanceId });
+    assert.equal(refused.notification.code, 'INVALID_TARGET');
+    const played = playCardCommon(state, 0, 0, { kind: 'unit', owner: 'opponent', instanceId: guardian.instanceId });
+    const entity = played.players[0].field[0];
+    assert.deepEqual([entity.attack, entity.health, entity.maxHealth], [2, 5, 5]);
+    const triggered = played.eventLog.entries.filter(entry => entry.type === 'triggered');
+    assert.equal(triggered.length, 1);
+    assert.deepEqual([triggered[0].trigger, triggered[0].targetMode, triggered[0].target.instanceId], ['onPlay', 'chosen', guardian.instanceId]);
+
+    // Jen jednotka se stejnými hodnotami: battlecry nemá cíl a nic se neohlásí
+    const same = createState({ hand: ['Mirror Entity'], mana: 5 }, { field: ['Assassin Scout'] });
+    same.eventLog = new EventLog();
+    const sameHint = targetingHint(same, 0, cardTargeting(same.players[0].hand[0]));
+    assert.deepEqual([sameHint.required, sameHint.validTargets], [false, []]);
+    const plain = playCardCommon(same, 0, 0, null);
+    assert.equal(plain.players[0].field[0].name, 'Mirror Entity');
+    assert.equal(plain.eventLog.entries.filter(entry => entry.type === 'triggered').length, 0);
+});
+
+test('Texty odmítnutí cíle mají jeden zdroj (REJECTIONS)', () => {
+    const { TARGET_CODES } = require('../game/targeting');
+    const { REJECTIONS } = require('../game/requests');
+    for (const [code, text] of Object.entries(TARGET_CODES)) assert.equal(text, REJECTIONS[code], code);
+    const state = createState({ hand: ['Fireball'], mana: 10 }, {});
+    assert.deepEqual(playCardCommon(state, 0, 0, { kind: 'unit', owner: 'opponent', instanceId: 'none' }).notification.code, 'INVALID_TARGET');
+});
