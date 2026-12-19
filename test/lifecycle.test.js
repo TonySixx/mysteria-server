@@ -269,3 +269,10 @@ test('LOW-9: klient 1.x nikdy nedostane joinGameResponse { status: waiting }', a
     t.after(() => manager.removeGame(started.gameId));
     assert.deepEqual(alice.of('joinGameResponse').map(response => response.status), ['joined']);
 });
+
+test('Klient 1.x nedostane v odpovědi na emoci replyTo', async t => {
+    const { alice, bob } = await startPvP(t, { alice: { protocolVersion: null }, bob: { protocolVersion: null } });
+    alice.client('emote', { emote: 'wow', requestId: 5 });
+    assert.deepEqual(alice.of('emote'), [{ player: 'self', emote: 'wow' }]);
+    assert.deepEqual(bob.of('emote'), [{ player: 'opponent', emote: 'wow' }]);
+});

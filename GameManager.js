@@ -1144,7 +1144,8 @@ class GameManager {
         game.players.forEach((receiver, index) => {
             if (receiver.socket.isAI) return;
             const message = { player: index === playerIndex ? 'self' : 'opponent', emote };
-            if (index === playerIndex && requestId !== undefined) message.replyTo = requestId;
+            // replyTo jen klientovi 2.0 (1.x žádná pole navíc nedostává)
+            if (index === playerIndex && requestId !== undefined && !this.isLegacy(receiver.socket)) message.replyTo = requestId;
             receiver.socket.emit('emote', message);
         });
     }

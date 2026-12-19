@@ -610,7 +610,8 @@ test('Combat log: klient 2.0 dostane prostý text a úseky, klient 1.x escapovan
     const segments = entries.flatMap(entry => entry.segments);
     assert.ok(segments.some(segment => segment.text === hostile && segment.style === 'self-name'));
     assert.ok(segments.some(segment => segment.text.startsWith(spoof) && segment.style === 'opponent-name'));
-    assert.ok(segments.every(segment => segment.style === null || /^[a-z-]+$/.test(segment.style)));
+    const styles = new Set([null, ...Object.values(require('../game/logHtml').SEGMENT_STYLES)]);
+    assert.ok(segments.every(segment => styles.has(segment.style)));
 
     // Klient 1.x: HTML, ve kterém jsou jen značky ze šablon; jména escapovaná
     const html = bob.of('gameState').flatMap(view => view.combatLogMessages).map(entry => entry.message);

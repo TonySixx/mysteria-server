@@ -62,8 +62,13 @@ function logForViewer(message, viewer) {
         (tag, name) => `<span class="${name === 'player-name' ? 'enemy-name' : 'player-name'}">`);
 }
 
-// Styly úseků pro klienta 2.0: jména z pohledu příjemce, ostatní podle šablony
-const SEGMENT_STYLES = { 'player-name': 'self-name', 'enemy-name': 'opponent-name' };
+// Styly úseků pro klienta 2.0 (uzavřený seznam, docs/PROTOCOL.md): jména z pohledu
+// příjemce, ostatní podle třídy v šabloně. Neznámá třída = bez stylu (null).
+const SEGMENT_STYLES = {
+    'player-name': 'self-name', 'enemy-name': 'opponent-name', 'spell-name': 'spell-name',
+    damage: 'damage', heal: 'heal', buff: 'buff', draw: 'draw', mana: 'mana', freeze: 'freeze',
+    attack: 'attack', health: 'health'
+};
 
 // Zpráva (už z pohledu příjemce, viz logForViewer) jako prostý text a úseky
 // { text, style }; style je null, nebo slovo jako 'spell-name', 'damage', 'heal'
@@ -74,7 +79,7 @@ function logSegments(message) {
         if (part === '') continue;
         const open = /^<span class="([a-z-]+)">$/.exec(part);
         if (open) {
-            styles.push(SEGMENT_STYLES[open[1]] || open[1]);
+            styles.push(SEGMENT_STYLES[open[1]] || null);
         } else if (part === '</span>') {
             styles.pop();
         } else {
@@ -88,4 +93,4 @@ function logSegments(message) {
     return { text: segments.map(segment => segment.text).join(''), segments };
 }
 
-module.exports = { html, joinHtml, SafeHtml, sanitizeLogHtml, logForViewer, logSegments, escapeHtml };
+module.exports = { html, joinHtml, SafeHtml, sanitizeLogHtml, logForViewer, logSegments, escapeHtml, SEGMENT_STYLES };
