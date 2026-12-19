@@ -387,20 +387,37 @@ test('Odpojení bez návratu ukončí hru událostí s důvodem disconnect', asy
     assert.equal(game().eventLog.entries.filter(event => event.type === 'gameOver').length, 1);
 });
 
-test('Nepovinný cíl v playCard a useHeroAbility server zatím přijme a ignoruje', async t => {
+test('Klient 1.x cíl neposílá: server vybere cíl za něj, poslaný cíl ověří', async t => {
     const { sockets: [alice], game, errors } = await startPvPGame(t);
     const state = game();
-    state.players[0].hand.unshift(...cards(['Fireball']));
+    state.players[0].hand.unshift(...cards(['Fireball', 'Fireball']));
+    state.players[0].field = cards(['Stone Guardian']);
+    state.players[1].field = cards(['Earth Golem']);
     state.players[0].mana = state.players[0].maxMana = 10;
-    const target = { kind: 'unit', owner: 'opponent', instanceId: 'neexistuje' };
-    alice.client('playCard', { cardIndex: 0, target });
-    alice.client('useHeroAbility', { target: { kind: 'hero', owner: 'opponent' } });
+    const ownUnit = state.players[0].field[0].instanceId;
+    const attackBefore = state.players[0].field[0].attack;
+
+    // Neplatný cíl se odmítne a nic se nestane
+    alice.client('playCard', { cardIndex: 0, target: { kind: 'unit', owner: 'opponent', instanceId: 'neexistuje' } });
     await sleep(5);
-    const types = alice.events().map(event => event.type);
-    assert.ok(types.includes('spellCast'));
-    assert.ok(types.includes('heroAbilityUsed'));
+    assert.ok(!alice.events().some(event => event.type === 'spellCast'));
+    assert.equal(game().players[0].hand.length, state.players[0].hand.length);
+
+    // Bez cíle: Fireball míří na hrdinu jako v 1.x
+    alice.client('playCard', { cardIndex: 0 });
+    await sleep(5);
+    const played = alice.events().find(event => event.type === 'cardPlayed');
+    assert.deepEqual([played.target, played.targetMode], [{ kind: 'hero', owner: 'opponent' }, 'chosen']);
     const cast = alice.events().find(event => event.type === 'spellCast');
     assert.deepEqual(cast.targets, [{ kind: 'hero', owner: 'opponent' }]);
+    assert.equal(game().players[1].hero.health, 24);
+
+    // Schopnost Warriora bez cíle: jediná vlastní jednotka
+    alice.client('useHeroAbility');
+    await sleep(5);
+    const ability = alice.events().find(event => event.type === 'heroAbilityUsed');
+    assert.deepEqual([ability.target, ability.targetMode], [{ kind: 'unit', instanceId: ownUnit, owner: 'self' }, 'chosen']);
+    assert.equal(game().players[0].field[0].attack, attackBefore + 1);
     assert.equal(errors.mock.callCount(), 0);
 });
 

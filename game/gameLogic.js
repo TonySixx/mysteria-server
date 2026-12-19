@@ -1,7 +1,15 @@
 const { UnitCard, SpellCard, SecretCard } = require('./CardClasses');
 const { random, uniqueId, shuffle, debugLog } = require('./engineUtils');
 const E = require('./events');
-const { sanitizeLogHtml } = require('./logHtml');
+const { sanitizeLogHtml, html, joinHtml } = require('./logHtml');
+const T = require('./targeting');
+
+// Cíl enginu jako entita pro události
+const targetEntity = target => (target.kind === 'hero' ? E.heroEntity(target.player) : E.unitEntity(target.unit, target.player));
+const refusal = (state, playerIndex, error) => ({
+    ...state,
+    notification: { message: error.text, code: error.code, forPlayer: playerIndex }
+});
 
 // Helper funkce pro přidání combat log zprávy
 function addCombatLogMessage(state, message) {
@@ -9,7 +17,8 @@ function addCombatLogMessage(state, message) {
         state.combatLogMessages = [];
     }
     state.combatLogMessages.push({
-        // Jména hráčů a karet v šabloně nesmí projít jako HTML (viz game/logHtml.js)
+        // Zpráva ze šablony html`…` (dosazené hodnoty jsou escapované); sanitizace
+        // je pojistka pro cokoli jiného (viz game/logHtml.js)
         message: sanitizeLogHtml(message),
         timestamp: Date.now()
     });
@@ -60,7 +69,7 @@ function recordTransform(state, unit, into, owner, source) {
 }
 
 // Karta opouští ruku jako zahraná (volá se, dokud je ještě v ruce)
-function recordCardPlayed(state, owner, card, cost, visibility = 'public', extraCost = 0) {
+function recordCardPlayed(state, owner, card, cost, visibility = 'public', extraCost = 0, extra = {}) {
     if (!state.eventLog) return;
     const hints = visibility === 'public' ? undefined : { type: card.type };
     E.record(state, 'cardPlayed', {
@@ -68,7 +77,8 @@ function recordCardPlayed(state, owner, card, cost, visibility = 'public', extra
         card: E.cardView(card, owner, visibility, hints),
         handIndex: E.handPosition(state, state.players[owner].hand, card),
         cost,
-        ...(extraCost ? { extraCost } : {})
+        ...(extraCost ? { extraCost } : {}),
+        ...extra
     });
 }
 
@@ -186,14 +196,14 @@ function startNextTurn(state, nextPlayer) {
                     returnedUnit.attacksThisTurn = 0;
                     returnedUnit.canAttack = true; // Výchozí hodnota
                     recordControlChanged(newState, returnedUnit, currentOwnerIndex, originalOwnerIndex, 'mirageExpired', false, null);
-                    addCombatLogMessage(newState, `<span class="spell-name">${returnedUnit.name}</span> returned to <span class="${originalOwnerIndex === 0 ? 'player-name' : 'enemy-name'}">${originalOwner.username}</span>'s control`);
+                    addCombatLogMessage(newState, html`<span class="spell-name">${returnedUnit.name}</span> returned to <span class="${originalOwnerIndex === 0 ? 'player-name' : 'enemy-name'}">${originalOwner.username}</span>'s control`);
                 } else {
                     E.record(newState, 'unitRemoved', newState.eventLog && {
                         unit: E.unitEntity(returnedUnit, currentOwnerIndex),
                         card: E.cardView(returnedUnit, currentOwnerIndex),
                         reason: 'noSpaceToReturn'
                     });
-                    addCombatLogMessage(newState, `<span class="spell-name">${returnedUnit.name}</span> was destroyed - no space on <span class="${originalOwnerIndex === 0 ? 'player-name' : 'enemy-name'}">${originalOwner.username}</span>'s board`);
+                    addCombatLogMessage(newState, html`<span class="spell-name">${returnedUnit.name}</span> was destroyed - no space on <span class="${originalOwnerIndex === 0 ? 'player-name' : 'enemy-name'}">${originalOwner.username}</span>'s board`);
                 }
             }
         }
@@ -234,7 +244,7 @@ function startNextTurn(state, nextPlayer) {
         E.heroDamaged(newState, nextPlayer, player.fatigueDamage, null, { cause: 'fatigue' });
 
         // Přidáme zprávu do combat logu
-        addCombatLogMessage(newState, `<span class="${nextPlayer === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> took <span class="damage">${player.fatigueDamage} fatigue damage</span> from an empty deck`);
+        addCombatLogMessage(newState, html`<span class="${nextPlayer === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> took <span class="damage">${player.fatigueDamage} fatigue damage</span> from an empty deck`);
         
         // Použijeme checkGameOver místo přímé kontroly
         const gameOverState = checkGameOver(newState);
@@ -244,7 +254,7 @@ function startNextTurn(state, nextPlayer) {
     }
 
     const playerName = newState.players[nextPlayer].username;
-    addCombatLogMessage(newState, `<span class="${nextPlayer === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> turn begins`);
+    addCombatLogMessage(newState, html`<span class="${nextPlayer === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> turn begins`);
 
     // Inicializujeme pole pro efekty, pokud neexistuje
     if (!newState.endTurnEffects) {
@@ -336,7 +346,7 @@ function startNextTurn(state, nextPlayer) {
         newState.players[nextPlayer].mana = Math.min(10, newState.players[nextPlayer].mana);
         newState.players[nextPlayer].nextTurnExtraMana = 0;
         E.manaChanged(newState, nextPlayer, bonusManaBefore, 'bonusMana', null);
-        addCombatLogMessage(newState, `<span class="${nextPlayer === 0 ? 'player-name' : 'enemy-name'}">${newState.players[nextPlayer].username}</span> gained <span class="mana">${extraMana} bonus mana crystal</span> from Mana Benefactor`);
+        addCombatLogMessage(newState, html`<span class="${nextPlayer === 0 ? 'player-name' : 'enemy-name'}">${newState.players[nextPlayer].username}</span> gained <span class="mana">${extraMana} bonus mana crystal</span> from Mana Benefactor`);
     }
     if (newState.players[nextPlayer].overloadedMana > 0) {
         var playerMana = newState.players[nextPlayer].mana;
@@ -363,13 +373,13 @@ function startNextTurn(state, nextPlayer) {
                 effectOwner.field.forEach(unit => {
                     if (unit) {
                         const healthBefore = unit.health;
-                        unit.health = Math.min(unit.maxHealth, unit.health + effect.amount);
+                        unit.health = healedHealth(unit, effect.amount);
                         E.unitHealed(newState, unit, previousPlayer, healthBefore, source);
                     }
                 });
 
                 const effectOwnerName = effectOwner.username;
-                addCombatLogMessage(newState, `<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${effectOwnerName}'s</span> <span class="spell-name">Time Weaver</span> restored <span class="heal">${effect.amount} health</span> to all friendly characters`);
+                addCombatLogMessage(newState, html`<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${effectOwnerName}'s</span> <span class="spell-name">Time Weaver</span> restored <span class="heal">${effect.amount} health</span> to all friendly characters`);
             }
             // Wolf Warrior efekt se nyní zpracuje pro oba hráče
             else if (effect.type === 'wolfAttack') {
@@ -380,7 +390,7 @@ function startNextTurn(state, nextPlayer) {
                     wolfWarrior.attack += 1;
                     E.statsChanged(newState, wolfWarrior, effect.owner, wolfWarrior.attack - 1, wolfWarrior.health, wolfWarrior.maxHealth, source);
                     const effectOwnerName = effectOwner.username;
-                    addCombatLogMessage(newState, `<span class="${effect.owner === 0 ? 'player-name' : 'enemy-name'}">${effectOwnerName}'s</span> <span class="spell-name">Wolf Warrior</span> gained <span class="attack">+1 attack</span>`);
+                    addCombatLogMessage(newState, html`<span class="${effect.owner === 0 ? 'player-name' : 'enemy-name'}">${effectOwnerName}'s</span> <span class="spell-name">Wolf Warrior</span> gained <span class="attack">+1 attack</span>`);
                 }
             }
 
@@ -396,7 +406,7 @@ function startNextTurn(state, nextPlayer) {
                     randomTarget.hasDivineShield = true;
                     randomTarget.divineShieldProcessed = false;
                     E.keywordChanged(newState, randomTarget, previousPlayer, 'divineShield', false, source);
-                    addCombatLogMessage(newState, `<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Twilight Guardian</span> gave <span class="buff">Divine Shield</span> to <span class="spell-name">${randomTarget.name}</span>`);
+                    addCombatLogMessage(newState, html`<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Twilight Guardian</span> gave <span class="buff">Divine Shield</span> to <span class="spell-name">${randomTarget.name}</span>`);
                 }
             }
 
@@ -411,7 +421,7 @@ function startNextTurn(state, nextPlayer) {
                     randomTarget.frozen = true;
                     randomTarget.frozenLastTurn = true;
                     E.freezeApplied(newState, randomTarget, 1 - effect.owner, false, source);
-                    addCombatLogMessage(newState, `<span class="${effect.owner === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Frost Overseer</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
+                    addCombatLogMessage(newState, html`<span class="${effect.owner === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Frost Overseer</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
                 }
             }
 
@@ -424,7 +434,7 @@ function startNextTurn(state, nextPlayer) {
                     angelGuardian.health += 1;
                     angelGuardian.maxHealth += 1;
                     E.statsChanged(newState, angelGuardian, previousPlayer, angelGuardian.attack - 1, angelGuardian.health - 1, angelGuardian.maxHealth - 1, source);
-                    addCombatLogMessage(newState, `<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Angel Guardian</span> gained <span class="buff">+1/+1</span>`);
+                    addCombatLogMessage(newState, html`<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Angel Guardian</span> gained <span class="buff">+1/+1</span>`);
                 }
             }
 
@@ -436,7 +446,7 @@ function startNextTurn(state, nextPlayer) {
                 zoxus.health += 1;
                 zoxus.maxHealth += 1;
                 E.statsChanged(newState, zoxus, previousPlayer, zoxus.attack - 1, zoxus.health - 1, zoxus.maxHealth - 1, source);
-                addCombatLogMessage(newState, `<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Zoxus</span> gained <span class="buff">+1/+1</span>`);
+                addCombatLogMessage(newState, html`<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Zoxus</span> gained <span class="buff">+1/+1</span>`);
             }
 
             else if (effect.type === "healingAcolyte" && effect.owner === previousPlayer) {
@@ -445,7 +455,7 @@ function startNextTurn(state, nextPlayer) {
                 const heroBefore = owner.hero.health;
                 owner.hero.health = Math.min(30, owner.hero.health + 1);
                 E.heroHealed(newState, previousPlayer, heroBefore, source);
-                addCombatLogMessage(newState, `<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Healing Acolyte</span> restored <span class="heal">1 health</span> to their hero`);
+                addCombatLogMessage(newState, html`<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Healing Acolyte</span> restored <span class="heal">1 health</span> to their hero`);
             }
 
             else if (effect.type === 'mysticChronicler' && effect.owner === previousPlayer) {
@@ -455,9 +465,9 @@ function startNextTurn(state, nextPlayer) {
                     var drawnCard = owner.deck.pop();
                     if (owner.hand.length < 10) {
                         owner.hand.push(drawnCard);
-                        addCombatLogMessage(newState, `<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Mystic Chronicler</span> <span class="draw">drew a card</span>`);
+                        addCombatLogMessage(newState, html`<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Mystic Chronicler</span> <span class="draw">drew a card</span>`);
                     } else {
-                        addCombatLogMessage(newState, `<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Mystic Chronicler</span> <span class="draw">burned a card</span> because their hand was full`);
+                        addCombatLogMessage(newState, html`<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Mystic Chronicler</span> <span class="draw">burned a card</span> because their hand was full`);
                     }
                     E.cardTaken(newState, previousPlayer, drawnCard, source);
                 }
@@ -479,7 +489,7 @@ function startNextTurn(state, nextPlayer) {
                     if (sourceUnit) E.triggered(newState, sourceUnit, previousPlayer, 'endOfTurn');
                     owner.field.push(spirit);
                     E.unitSummoned(newState, spirit, previousPlayer, 'summoned', source);
-                    addCombatLogMessage(newState, `<span class="${effect.owner === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Spirit Summoner</span> summoned a <span class="spell-name">Spirit</span>`);
+                    addCombatLogMessage(newState, html`<span class="${effect.owner === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Spirit Summoner</span> summoned a <span class="spell-name">Spirit</span>`);
                 }
             }
         });
@@ -517,7 +527,7 @@ function startNextTurn(state, nextPlayer) {
                         E.triggered(newState, unit, nextPlayer, 'startOfTurn');
                         currentPlayer.mana = Math.min(10, currentPlayer.mana + manaGain);
                         if (newState.eventLog) E.manaChanged(newState, nextPlayer, collectorManaBefore, 'effect', E.unitEntity(unit, nextPlayer));
-                        addCombatLogMessage(newState, `<span class="${nextPlayer === 0 ? 'player-name' : 'enemy-name'}">${currentPlayer.username}'s</span> <span class="spell-name">Mana Collector</span> granted <span class="mana">${manaGain} mana</span>`);
+                        addCombatLogMessage(newState, html`<span class="${nextPlayer === 0 ? 'player-name' : 'enemy-name'}">${currentPlayer.username}'s</span> <span class="spell-name">Mana Collector</span> granted <span class="mana">${manaGain} mana</span>`);
                     }
                 });
             }
@@ -534,14 +544,14 @@ function startNextTurn(state, nextPlayer) {
                     E.triggered(newState, card, playerIndex, 'startOfTurn');
                     card.attack -= 1;
                     E.statsChanged(newState, card, playerIndex, card.attack + 1, card.health, card.maxHealth, null, 'debuff');
-                    addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Raging Berserker</span> lost <span class="attack">1 attack</span>`);
+                    addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Raging Berserker</span> lost <span class="attack">1 attack</span>`);
                 }
                 else if (card.name === 'Friendly Spirit') {
                     E.triggered(newState, card, playerIndex, 'startOfTurn');
                     card.health += 1;
                     card.maxHealth += 1;
                     E.statsChanged(newState, card, playerIndex, card.attack, card.health - 1, card.maxHealth - 1, null);
-                    addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Friendly Spirit</span> gained <span class="health">+1 health</span>`);
+                    addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Friendly Spirit</span> gained <span class="health">+1 health</span>`);
                 }
             }
         });
@@ -562,7 +572,7 @@ function startNextTurn(state, nextPlayer) {
                 );
                 previousPlayerState.hand.push(fateToken);
                 recordFateTokenCreated(newState, previousPlayer, handOfFate, fateToken);
-                addCombatLogMessage(newState, `<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${previousPlayerState.username}'s</span> <span class="spell-name">Hand of Fate</span> was transformed into a <span class="spell-name">Fate Token</span>`);
+                addCombatLogMessage(newState, html`<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${previousPlayerState.username}'s</span> <span class="spell-name">Hand of Fate</span> was transformed into a <span class="spell-name">Fate Token</span>`);
         }
     }
 
@@ -581,7 +591,7 @@ function startNextTurn(state, nextPlayer) {
                 const bonusCard = player.deck.splice(randomIndex, 1)[0];
                 player.hand.push(bonusCard);
                 if (newState.eventLog) E.cardTaken(newState, nextPlayer, bonusCard, E.cardEntity(fateToken, nextPlayer));
-                addCombatLogMessage(newState, `<span class="${nextPlayer === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Fate Token</span> granted them a random card from their deck`);
+                addCombatLogMessage(newState, html`<span class="${nextPlayer === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Fate Token</span> granted them a random card from their deck`);
             }
         }
 
@@ -664,7 +674,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
             player.hero.health = Math.min(30, player.hero.health + 3);
             E.heroHealed(newState, owner, heroBefore, self);
             unit.divineShieldProcessed = true;
-            addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Crystal Guardian</span> restored <span class="heal">3 health</span> to their hero`);
+            addCombatLogMessage(newState, html`<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Crystal Guardian</span> restored <span class="heal">3 health</span> to their hero`);
         }
 
         // Efekt Spirit Guardian při ztrátě Divine Shield
@@ -682,7 +692,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
                     randomTarget.hasDivineShield = true;
                     randomTarget.divineShieldProcessed = false;
                     E.keywordChanged(newState, randomTarget, owner, 'divineShield', hadShield, self);
-                    addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Spirit Guardian</span> gave <span class="buff">Divine Shield</span> to <span class="spell-name">${randomTarget.name}</span>`);
+                    addCombatLogMessage(newState, html`<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Spirit Guardian</span> gave <span class="buff">Divine Shield</span> to <span class="spell-name">${randomTarget.name}</span>`);
                 }
             }
         }
@@ -692,7 +702,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
             const cursedDamage = damage * 2;
             unit.health -= cursedDamage;
             E.unitDamaged(newState, unit, owner, cursedDamage, source, { cursed: true, ...(ingoreDivineShield ? { ignoresDivineShield: true } : {}) });
-            if (cursedDamage > 0) addCombatLogMessage(newState, `<span class="spell-name">${unit.name}</span> takes <span class="damage">double damage (${cursedDamage})</span> due to curse`);
+            if (cursedDamage > 0) addCombatLogMessage(newState, html`<span class="spell-name">${unit.name}</span> takes <span class="damage">double damage (${cursedDamage})</span> due to curse`);
         } else {
             unit.health -= damage;
             E.unitDamaged(newState, unit, owner, damage, source, ingoreDivineShield ? { ignoresDivineShield: true } : undefined);
@@ -708,7 +718,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
             E.triggered(newState, unit, owner, 'onDeath');
             player.hand.push(coin);
             E.cardAddedToHand(newState, owner, coin, 'generated', self);
-            addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Arcane Wisp</span> added <span class="spell-name">The Coin</span> to their hand`);
+            addCombatLogMessage(newState, html`<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Arcane Wisp</span> added <span class="spell-name">The Coin</span> to their hand`);
         }
     }
 
@@ -724,7 +734,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
                 message: 'Defensive Scout drew a card!',
                 forPlayer: 1 - playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Defensive Scout</span> <span class="draw">drew a card</span>`);
+            addCombatLogMessage(newState, html`<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Defensive Scout</span> <span class="draw">drew a card</span>`);
         }
     }
 
@@ -737,7 +747,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
                 var drawnCard = opponent.deck.pop();
                 opponent.hand.push(drawnCard);
                 E.cardTaken(newState, owner, drawnCard, self);
-                addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Death Prophet</span> <span class="draw">drew a card</span> on death`);
+                addCombatLogMessage(newState, html`<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Death Prophet</span> <span class="draw">drew a card</span> on death`);
             }
         }
 
@@ -753,7 +763,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
                 randomTarget.frozen = true;
                 randomTarget.frozenLastTurn = false;
                 E.freezeApplied(newState, randomTarget, playerIndex, wasFrozen, self);
-                addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Ice Revenant</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
+                addCombatLogMessage(newState, html`<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Ice Revenant</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
             }
         }
 
@@ -765,7 +775,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
                     unit.attack += 1;
                     // Zdrojem je jednotka, která na smrt reaguje, ne ta, která umřela
                     E.statsChanged(newState, unit, pIndex, unit.attack - 1, unit.health, unit.maxHealth, newState.eventLog && E.unitEntity(unit, pIndex));
-                    addCombatLogMessage(newState, `<span class="${pIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">${unit.name}</span> gained <span class="attack">+1 attack</span>`);
+                    addCombatLogMessage(newState, html`<span class="${pIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">${unit.name}</span> gained <span class="attack">+1 attack</span>`);
                 }
             });
         });
@@ -789,7 +799,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
                 E.triggered(newState, unit, owner, 'onDeath');
                 player.field[fieldIndex] = hatchling;
                 E.unitSummoned(newState, hatchling, owner, 'summoned', self);
-                addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Phoenix</span> was reborn as a Phoenix Hatchling`);
+                addCombatLogMessage(newState, html`<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Phoenix</span> was reborn as a Phoenix Hatchling`);
             }
         }
 
@@ -799,7 +809,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
             E.triggered(newState, unit, owner, 'onDeath');
             player.hero.health = Math.max(0, player.hero.health - 3);
             E.heroDamaged(newState, owner, 3, self);
-            addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Cursed Imp</span> dealt <span class="damage">3 damage</span> to their hero`);
+            addCombatLogMessage(newState, html`<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Cursed Imp</span> dealt <span class="damage">3 damage</span> to their hero`);
         }
 
         // Přidáme efekt pro Fire Dragon
@@ -820,7 +830,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
             owner.deck.splice(randomIndex, 0, fireball);
             E.cardsShuffledIntoDeck(newState, 1 - playerIndex, [fireball], self);
 
-            addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Fire Dragon</span> shuffled a <span class="spell-name">Fireball</span> into their deck`);
+            addCombatLogMessage(newState, html`<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Fire Dragon</span> shuffled a <span class="spell-name">Fireball</span> into their deck`);
         }
 
         // Přidáme efekt pro Sacred Dragon
@@ -830,7 +840,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
             E.triggered(newState, unit, 1 - playerIndex, 'onDeath');
             owner.hero.health = 30;
             E.heroHealed(newState, 1 - playerIndex, heroBefore, self);
-            addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Sacred Dragon</span> restored their hero to <span class="heal">full health</span>`);
+            addCombatLogMessage(newState, html`<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${owner.username}'s</span> <span class="spell-name">Sacred Dragon</span> restored their hero to <span class="heal">full health</span>`);
         }
 
         // Přidáme efekt pro Arcane Summoner
@@ -855,7 +865,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
                 shuffledWisps.push(arcaneWisp);
             }
             E.cardsShuffledIntoDeck(newState, owner, shuffledWisps, self);
-            addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Arcane Summoner</span> shuffled two <span class="spell-name">Arcane Wisps</span> into their deck`);
+            addCombatLogMessage(newState, html`<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Arcane Summoner</span> shuffled two <span class="spell-name">Arcane Wisps</span> into their deck`);
         }
 
         // Přidáme efekt pro Eternal Wanderer
@@ -875,7 +885,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
                 E.triggered(newState, unit, owner, 'onDeath');
                 player.hand.push(wanderer);
                 E.cardAddedToHand(newState, owner, wanderer, 'generated', self);
-                addCombatLogMessage(newState, `<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Eternal Wanderer</span> returned to their hand`);
+                addCombatLogMessage(newState, html`<span class="${(1 - playerIndex) === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Eternal Wanderer</span> returned to their hand`);
             }
         }
 
@@ -890,7 +900,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
                 randomTarget.frozen = true;
                 randomTarget.frozenLastTurn = false;
                 E.freezeApplied(newState, randomTarget, playerIndex, wasFrozen, self);
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${unit.name}</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${unit.name}</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
             }
         }
 
@@ -902,7 +912,7 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
                 var drawnCard = enemyPlayer.deck.pop();
                 enemyPlayer.hand.push(drawnCard);
                 E.cardTaken(newState, playerIndex, drawnCard, self);
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'enemy-name' : 'player-name'}">${opponent.username}</span> drew a card from <span class="spell-name">Bee Guardian's</span> death effect`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'enemy-name' : 'player-name'}">${opponent.username}</span> drew a card from <span class="spell-name">Bee Guardian's</span> death effect`);
             }
         }
     }
@@ -932,7 +942,9 @@ function getSpellError(card, player, opponent) {
 
 // Proč by engine kartu z ruky teď nezahrál: { code, text } nebo null. Stejné
 // kontroly jako playCardCommon, bez změny stavu (nápověda playable v pohledu hráče).
-function getPlayError(state, playerIndex, cardIndex) {
+// target: undefined = jen nápověda (jde kartu zahrát s nějakým cílem?), jinak cíl
+// žádosti (null nebo Ref z pohledu hráče).
+function getPlayError(state, playerIndex, cardIndex, target = undefined) {
     const player = state.players[playerIndex];
     const opponent = state.players[1 - playerIndex];
     const card = player.hand[cardIndex];
@@ -945,19 +957,25 @@ function getPlayError(state, playerIndex, cardIndex) {
             : null;
     }
     if (card instanceof UnitCard) {
-        return player.field.length >= 7 ? { code: 'BOARD_FULL', text: 'No space on the field!' } : null;
+        if (player.field.length >= 7) return { code: 'BOARD_FULL', text: 'No space on the field!' };
+        return T.checkTarget(state, playerIndex, T.cardTargeting(card), target).error || null;
     }
-    if (card instanceof SpellCard) return getSpellError(card, player, opponent);
+    if (card instanceof SpellCard) {
+        return getSpellError(card, player, opponent)
+            || T.checkTarget(state, playerIndex, T.cardTargeting(card), target).error
+            || null;
+    }
     return null;
 }
 
 // Proč by engine schopnost hrdiny teď nepoužil: { code, text } nebo null
-function getHeroAbilityError(state, playerIndex) {
+// (target jako u getPlayError)
+function getHeroAbilityError(state, playerIndex, target = undefined) {
     const player = state.players[playerIndex];
     if (!player.hero || player.hero.hasUsedAbility) return { code: 'ABILITY_ALREADY_USED', text: 'Hero ability already used this turn!' };
     if (player.mana < player.hero.abilityCost) return { code: 'NOT_ENOUGH_MANA', text: 'Not enough mana!' };
     if (!(player.hero.id >= 1 && player.hero.id <= 6)) return { code: 'INVALID_REQUEST', text: 'This hero has no ability.' };
-    return null;
+    return T.checkTarget(state, playerIndex, T.abilityTargeting(state, playerIndex), target).error || null;
 }
 
 // O kolik many jsou kouzla dražší kvůli soupeřovým Spell Breakerům
@@ -982,7 +1000,62 @@ function getCopyableCards(hand) {
     return hand.filter(card => card.name !== 'Hand of Fate' && card.name !== 'Fate Token');
 }
 
-function handleSpellEffects(card, player, opponent, state, playerIndex) {
+// Zdraví jednotky po léčení: nejvýš maximum, ale nikdy méně než teď. Bonusy
+// „+X Health" (Taunt Collector, Zoxus…) zvyšují jen zdraví, ne maximum; léčení
+// dřív takové jednotce zdraví bez jakékoli události snížilo.
+function healedHealth(unit, amount) {
+    return Math.max(unit.health, Math.min(unit.maxHealth, unit.health + amount));
+}
+
+// Vyléčí jednotku nejvýš na její maximum; vrátí, kolik zdraví přibylo
+function healUnit(state, unit, owner, amount, source) {
+    const before = unit.health;
+    unit.health = healedHealth(unit, amount);
+    E.unitHealed(state, unit, owner, before, source);
+    return unit.health - before;
+}
+
+// Úklid po účincích, které mohly zabít jednotky: ohlásí smrti, započítá je
+// (Ancient Colossus zlevní) a odebere mrtvé ze stolu
+function removeDeadUnits(newState) {
+    E.sweepDeaths(newState);
+    newState.players.forEach(player => {
+        const deadUnits = player.field.filter(unit => unit && unit.health <= 0).length;
+        newState.deadMinionsCount += deadUnits;
+
+        // Aktualizujeme cenu Ancient Colossus ve všech místech
+        newState.players.forEach(p => {
+            // V ruce
+            p.hand.forEach(card => {
+                if (card.name === 'Ancient Colossus') {
+                    card.manaCost = Math.max(1, 30 - newState.deadMinionsCount);
+                }
+            });
+            // V balíčku
+            p.deck.forEach(card => {
+                if (card.name === 'Ancient Colossus') {
+                    card.manaCost = Math.max(1, 30 - newState.deadMinionsCount);
+                }
+            });
+        });
+
+        // Odstraníme mrtvé jednotky
+        player.field = player.field.filter(unit => unit && unit.health > 0);
+    });
+}
+
+// Jednotka vrácená do ruky je karta ve výchozím stavu (bez poškození, buffů a
+// zmrazení), se stejným instanceId kvůli animaci
+function freshUnitCard(unit) {
+    const fresh = new UnitCard(unit.id, unit.name, unit.manaCost,
+        unit.printedAttack ?? unit.attack, unit.printedHealth ?? unit.maxHealth,
+        unit.effect, unit.image, unit.rarity);
+    fresh.instanceId = unit.instanceId;
+    return fresh;
+}
+
+// target: cíl zvolený při zahrání (TARGETING-PROPOSAL), rule: pravidlo cílení karty
+function handleSpellEffects(card, player, opponent, state, playerIndex, target = null, rule = null) {
     debugLog('Začátek aplikace kouzla:', {
         cardName: card.name,
         playerMana: player.mana,
@@ -1029,7 +1102,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
             E.triggered(newState, unit, playerIndex, 'onSpellCast');
             unit.attack += 2;
             onSpellCast(unit, unit.attack - 2, unit.health, unit.maxHealth);
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> <span class="spell-name">Battle Mage</span> gained <span class="attack">+2 attack</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> <span class="spell-name">Battle Mage</span> gained <span class="attack">+2 attack</span>`);
         }
     });
 
@@ -1039,7 +1112,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
             E.triggered(newState, unit, playerIndex, 'onSpellCast');
             unit.attack += 2;
             onSpellCast(unit, unit.attack - 2, unit.health, unit.maxHealth);
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> <span class="spell-name">Arcane Berserker</span> gained <span class="attack">+2 attack</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> <span class="spell-name">Arcane Berserker</span> gained <span class="attack">+2 attack</span>`);
         }
     });
 
@@ -1050,12 +1123,36 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
             unit.health += 2;
             unit.maxHealth += 2;
             onSpellCast(unit, unit.attack, unit.health - 2, unit.maxHealth - 2);
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> <span class="spell-name">Runic Warden</span> gained <span class="health">+2 health</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> <span class="spell-name">Runic Warden</span> gained <span class="health">+2 health</span>`);
         }
     });
 
+    // Cíl zvolený při zahrání musí platit i těsně před účinkem; jinak cílená část
+    // propadne a proběhne jen pevná část (ve v1 to žádná karta nezpůsobí)
+    const aimed = target && rule && T.stillValid(newState, playerIndex, rule, target) ? target : null;
+    // Poškození zvolené jednotce (Divine Shield, kletba, smrt a deathrattly jako u ostatních kouzel)
+    const damageUnit = (unit, amount, ignoreDivineShield = false) => {
+        const afterEffect = handleUnitDamage(unit, amount, opponent, playerIndex, newState, ignoreDivineShield, src);
+        if (afterEffect) afterEffect();
+    };
+    const spellOnUnit = (name, amount) => {
+        damageUnit(aimed.unit, amount);
+        newState.notification = { message: `${name} dealt ${amount} damage to ${aimed.unit.name}!`, forPlayer: playerIndex };
+        addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">${name}</span> dealing <span class="damage">${amount} damage</span> to <span class="spell-name">${aimed.unit.name}</span>`);
+    };
+    // Kouzla, která cílí na postavu, ale nemají zvolený platný cíl, neudělají nic
+    // (Holy Strike a Soothing Return mají pevnou část, ta proběhne vždy)
+    if (T.SPELLS[card.name] && !aimed && card.name !== 'Holy Strike' && card.name !== 'Soothing Return') {
+        addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">${card.name}</span> but the target was gone`);
+        return checkGameOver(newState);
+    }
+
     switch (card.name) {
         case 'Fireball':
+            if (aimed.kind === 'unit') {
+                spellOnUnit('Fireball', 6);
+                break;
+            }
             // Fireball nyní působí pouze 6 poškození nepřátelskému hrdinovi
             opponent.hero.health = Math.max(0, opponent.hero.health - 6);
             E.heroDamaged(newState, opponentIndex, 6, src);
@@ -1067,31 +1164,44 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 message: `Fireball dealt 6 damage to the ${opponentName}'s hero!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Fireball</span> dealing <span class="damage">6 damage</span> to ${opponentName}'s hero`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Fireball</span> dealing <span class="damage">6 damage</span> to ${opponentName}'s hero`);
             break;
 
         case 'Hellfire':
+            if (aimed.kind === 'unit') {
+                spellOnUnit('Hellfire', 10);
+                break;
+            }
             opponent.hero.health = Math.max(0, opponent.hero.health - 10);
             E.heroDamaged(newState, opponentIndex, 10, src);
             newState.notification = {
                 message: `Hellfire dealt 10 damage to the ${opponentName}'s hero!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Hellfire</span> dealing <span class="damage">10 damage</span> to ${opponentName}'s hero`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Hellfire</span> dealing <span class="damage">10 damage</span> to ${opponentName}'s hero`);
             break;
 
         case 'Lightning Bolt':
+            if (aimed.kind === 'unit') {
+                spellOnUnit('Lightning Bolt', 3);
+                break;
+            }
             opponent.hero.health = Math.max(0, opponent.hero.health - 3);
             E.heroDamaged(newState, opponentIndex, 3, src);
             newState.notification = {
                 message: `Lightning Bolt dealt 3 damage to the ${opponentName}'s hero!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Lightning Bolt</span> dealing <span class="damage">3 damage</span> to ${opponentName}'s hero`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Lightning Bolt</span> dealing <span class="damage">3 damage</span> to ${opponentName}'s hero`);
             break;
 
         case 'Healing Touch':
-            // Healing Touch nyní léčí pouze vlastního hrdinu
+            if (aimed.kind === 'unit') {
+                const healed = healUnit(newState, aimed.unit, playerIndex, 8, src);
+                newState.notification = { message: `Healing Touch restored ${healed} health to ${aimed.unit.name}!`, forPlayer: playerIndex };
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Healing Touch</span> restoring <span class="heal">${healed} health</span> to <span class="spell-name">${aimed.unit.name}</span>`);
+                break;
+            }
             const oldHealth = player.hero.health;
             player.hero.health = Math.min(player.hero.health + 8, 30);
             var healAmount = player.hero.health - oldHealth;
@@ -1105,7 +1215,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 message: `Healing Touch restored ${healAmount} health to your hero!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Healing Touch</span> restoring <span class="heal">${healAmount} health</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Healing Touch</span> restoring <span class="heal">${healAmount} health</span>`);
             break;
 
         case 'Glacial Burst':
@@ -1121,7 +1231,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 message: 'All enemy units were frozen!',
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Glacial Burst</span> and <span class="freeze">froze all enemy units</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Glacial Burst</span> and <span class="freeze">froze all enemy units</span>`);
             break;
 
         case 'Inferno Wave':
@@ -1138,7 +1248,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 message: 'Inferno Wave dealt 4 damage to all enemy units!',
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Inferno Wave</span> dealing <span class="damage">4 damage</span> to ${damagedUnits} enemy units`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Inferno Wave</span> dealing <span class="damage">4 damage</span> to ${damagedUnits} enemy units`);
             break;
 
         case 'The Coin':
@@ -1149,7 +1259,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 message: 'Gained 1 mana crystal!',
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> used <span class="spell-name">The Coin</span> and gained <span class="mana">1 mana crystal</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> used <span class="spell-name">The Coin</span> and gained <span class="mana">1 mana crystal</span>`);
             break;
 
         case 'Arcane Intellect':
@@ -1168,20 +1278,21 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 message: `Drew ${cardsDrawn.length} cards!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Arcane Intellect</span> and <span class="draw">drew ${cardsDrawn.length} cards</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Arcane Intellect</span> and <span class="draw">drew ${cardsDrawn.length} cards</span>`);
             break;
 
         case 'Mind Control':
-            // Najdeme všechny dostupné nepřátelské jednotky (že nějaké jsou, hlídá getSpellCastError)
-            var availableTargets = opponent.field.filter(unit => unit !== null);
-
-            // Vybereme náhodnou jednotku
-            var randomIndex = Math.floor(random() * availableTargets.length);
-            const targetUnit = availableTargets[randomIndex];
+            // Vybraná nepřátelská jednotka (místo na stole hlídá getSpellCastError)
+            const targetUnit = aimed.unit;
 
             // Najdeme původní index jednotky v poli protivníka
             const originalIndex = opponent.field.indexOf(targetUnit);
             opponent.field[originalIndex] = null; // Odstraníme jednotku z původní pozice
+
+            // Převzetí je trvalé, i když jednotku soupeř ukradl jen dočasně (Phantom Mirage)
+            delete targetUnit.temporaryOwnerChange;
+            delete targetUnit.originalOwner;
+            delete targetUnit.turnsUntilReturn;
 
             // Přidáme jednotku do pole hráče
             targetUnit.hasAttacked = true; // Nemůže útočit v tomto kole
@@ -1192,7 +1303,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 message: `Took control of enemy ${targetUnit.name}!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Control</span> and took control of <span class="spell-name">${targetUnit.name}</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Control</span> and took control of <span class="spell-name">${targetUnit.name}</span>`);
             break;
 
         case 'Arcane Explosion':
@@ -1212,7 +1323,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 message: `Dealt 1 damage to ${damagedCount} enemy minions!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Arcane Explosion</span> dealing <span class="damage">1 damage</span> to ${damagedCount} enemy minions`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Arcane Explosion</span> dealing <span class="damage">1 damage</span> to ${damagedCount} enemy minions`);
             break;
 
         case 'Holy Nova':
@@ -1237,7 +1348,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
             player.field.forEach(unit => {
                 if (unit) {
                     const oldHealth = unit.health;
-                    unit.health = Math.min(unit.maxHealth, unit.health + 2);
+                    unit.health = healedHealth(unit, 2);
                     E.unitHealed(newState, unit, playerIndex, oldHealth, src);
                     if (unit.health > oldHealth) healedCount++;
                 }
@@ -1251,7 +1362,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 message: `Dealt 2 damage to all enemies and restored 2 health to all friendly characters!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Holy Nova</span> dealing <span class="damage">2 damage</span> to enemies and restoring <span class="heal">2 health</span> to friendly characters`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Holy Nova</span> dealing <span class="damage">2 damage</span> to enemies and restoring <span class="heal">2 health</span> to friendly characters`);
             break;
 
         case 'Mana Surge':
@@ -1266,7 +1377,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 message: `Restored mana to maximum (${player.maxMana})!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mana Surge</span> and restored mana to <span class="mana">${player.maxMana}</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mana Surge</span> and restored mana to <span class="mana">${player.maxMana}</span>`);
             break;
 
         case 'Mana Fusion':
@@ -1275,7 +1386,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
             E.manaChanged(newState, playerIndex, manaBefore, 'effect', src);
             player.overloadedMana = (player.overloadedMana || 0) + 2;
             recordOverload(newState, playerIndex, 2, src);
-            addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> gained <span class="mana">2 temporary mana</span> but will be overloaded next turn`);
+            addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> gained <span class="mana">2 temporary mana</span> but will be overloaded next turn`);
             break;
 
         case 'Soul Exchange':
@@ -1293,7 +1404,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 message: `Swapped hero health with opponent!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Soul Exchange</span> and swapped hero health values`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Soul Exchange</span> and swapped hero health values`);
             break;
 
         case 'Arcane Storm':
@@ -1327,7 +1438,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 message: `Arcane Storm dealt ${damage} damage to all characters!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Arcane Storm</span> dealing <span class="damage">${damage} damage</span> to all characters`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Arcane Storm</span> dealing <span class="damage">${damage} damage</span> to all characters`);
             break;
 
         case 'Mirror Image':
@@ -1353,7 +1464,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 message: `Created ${mirrorImages.length} Mirror Images with Taunt!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mirror Image</span> and summoned ${mirrorImages.length} Mirror Images`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mirror Image</span> and summoned ${mirrorImages.length} Mirror Images`);
             break;
 
         case 'Sacrifice Pact':
@@ -1368,7 +1479,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                     E.cardTaken(newState, playerIndex, drawnCard, src);
                 }
             }
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Sacrifice Pact</span> taking <span class="damage">3 damage</span> and drawing cards`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Sacrifice Pact</span> taking <span class="damage">3 damage</span> and drawing cards`);
             break;
 
         case 'Mass Fortification':
@@ -1384,7 +1495,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                     buffedCount++;
                 }
             });
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mass Fortification</span> buffing ${buffedCount} minions`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mass Fortification</span> buffing ${buffedCount} minions`);
             break;
 
         case 'Magic Arrows':
@@ -1416,16 +1527,11 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
             }
 
             // Vytvoříme zprávu pro combat log
-            const arrowsMessage = damageLog.map(target => 
-                target === 'hero' ? 
-                `enemy hero` : 
-                `<span class="spell-name">${target}</span>`
-            ).join(', ');
+            const arrowsMessage = joinHtml(damageLog.map(target => (target === 'hero'
+                ? html`enemy hero`
+                : html`<span class="spell-name">${target}</span>`)), ', ');
 
-            addCombatLogMessage(newState, 
-                `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast ` +
-                `<span class="spell-name">Magic Arrows</span> hitting ${arrowsMessage}`
-            );
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Magic Arrows</span> hitting ${arrowsMessage}`);
             break;
 
         case 'Divine Formation':
@@ -1438,12 +1544,12 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 }
             });
             
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Divine Formation</span> giving <span class="buff">Taunt</span> to ${tauntsGiven} Divine Shield minions`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Divine Formation</span> giving <span class="buff">Taunt</span> to ${tauntsGiven} Divine Shield minions`);
             break;
 
         case 'Mind Theft':
             if (opponent.hand.length === 0) {
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Theft</span> but opponent's hand was empty`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Theft</span> but opponent's hand was empty`);
                 break;
             }
             
@@ -1457,14 +1563,14 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                     from: E.SIDES[opponentIndex], to: E.SIDES[playerIndex],
                     card: E.cardView(stolenCard, playerIndex), handIndex: E.handPosition(newState, player.hand, stolenCard), burned: false, source: src
                 });
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Theft</span> and stole a card from opponent's hand`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Theft</span> and stole a card from opponent's hand`);
             } else {
                 // Ukradená karta se do plné ruky nevejde a zmizí; zloděj ji neuvidí
                 E.record(newState, 'cardStolen', newState.eventLog && {
                     from: E.SIDES[opponentIndex], to: E.SIDES[playerIndex],
                     card: E.cardView(stolenCard, opponentIndex, 'owner'), handIndex: null, burned: true, source: src
                 });
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Theft</span> but their hand was full`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Theft</span> but their hand was full`);
             }
             break;
 
@@ -1486,9 +1592,9 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 var heroBefore = player.hero.health;
                 player.hero.health = Math.min(30, player.hero.health + shieldsDestroyed);
                 E.heroHealed(newState, playerIndex, heroBefore, src);
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Shield Breaker</span> destroying <span class="buff">${shieldsDestroyed} Divine Shields</span> and restoring <span class="heal">${shieldsDestroyed} health</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Shield Breaker</span> destroying <span class="buff">${shieldsDestroyed} Divine Shields</span> and restoring <span class="heal">${shieldsDestroyed} health</span>`);
             } else {
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Shield Breaker</span> but found no Divine Shields`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Shield Breaker</span> but found no Divine Shields`);
             }
             break;
 
@@ -1497,7 +1603,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
             var validCardsToCopy = getCopyableCards(opponent.hand);
 
             if (validCardsToCopy.length === 0) {
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Copy</span> but there was nothing to copy`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Copy</span> but there was nothing to copy`);
                 break;
             }
 
@@ -1506,9 +1612,9 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 player.hand.push(copiedCard);
                 // Kopii vidí jen sesílající; soupeř neví, kterou kartu ztratil z dohledu
                 E.cardAddedToHand(newState, playerIndex, copiedCard, 'copied', src, 'owner');
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Copy</span> and copied a card from opponent's hand`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Copy</span> and copied a card from opponent's hand`);
             } else {
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Copy</span> but their hand was full`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mind Copy</span> but their hand was full`);
             }
             break;
 
@@ -1530,17 +1636,11 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 }
             });
             
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mass Dispel</span> removing <span class="buff">Taunt</span> from ${tauntsRemoved} minions`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mass Dispel</span> removing <span class="buff">Taunt</span> from ${tauntsRemoved} minions`);
             break;
 
         case 'Frostbolt':
-            var availableTargets = opponent.field.filter(unit => unit !== null);
-            if (availableTargets.length === 0) {
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Frostbolt</span> but there were no targets`);
-                break;
-            }
-            
-            var randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
+            var randomTarget = aimed.unit;
             var afterEffectFunc = handleUnitDamage(randomTarget, 3, opponent, playerIndex, newState, false, src);
             if (afterEffectFunc) afterEffectFunc();
 
@@ -1550,7 +1650,7 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
             randomTarget.canAttack = false;
             E.freezeApplied(newState, randomTarget, opponentIndex, wasFrozen, src);
             
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Frostbolt</span> dealing <span class="damage">3 damage</span> and <span class="freeze">freezing</span> <span class="spell-name">${randomTarget.name}</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Frostbolt</span> dealing <span class="damage">3 damage</span> and <span class="freeze">freezing</span> <span class="spell-name">${randomTarget.name}</span>`);
             break;
 
         case 'Polymorph Wave':
@@ -1576,15 +1676,14 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                     recordTransform(newState, unit, isDuck, duckOwner, src);
                 }
             });
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Polymorph Wave</span> transforming all minions into Ducks`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Polymorph Wave</span> transforming all minions into Ducks`);
             break;
 
         case 'Holy Strike':
-            var validTargets = opponent.field.filter(unit => unit !== null);
-            if (validTargets.length > 0) {
-                var randomTarget = validTargets[Math.floor(random() * validTargets.length)];
-                var afterEffectFunc = handleUnitDamage(randomTarget, 2, opponent, playerIndex, newState, false, src);
-                if (afterEffectFunc) afterEffectFunc();
+            // 3 poškození vybrané nepřátelské jednotce, léčení hrdiny proběhne vždy
+            if (aimed) {
+                var randomTarget = aimed.unit;
+                damageUnit(randomTarget, 3);
 
                 // Léčení hrdiny
                 var healAmount = 2;
@@ -1592,13 +1691,13 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                 player.hero.health = Math.min(30, player.hero.health + healAmount);
                 E.heroHealed(newState, playerIndex, heroBefore, src);
 
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Holy Strike</span> dealing <span class="damage">2 damage</span> to <span class="spell-name">${randomTarget.name}</span> and restoring <span class="heal">2 health</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Holy Strike</span> dealing <span class="damage">3 damage</span> to <span class="spell-name">${randomTarget.name}</span> and restoring <span class="heal">2 health</span>`);
             } else {
                 // Pokud nejsou cíle, stále vyléčíme hrdinu
                 var heroBefore = player.hero.health;
                 player.hero.health = Math.min(30, player.hero.health + 2);
                 E.heroHealed(newState, playerIndex, heroBefore, src);
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Holy Strike</span> restoring <span class="heal">2 health</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Holy Strike</span> restoring <span class="heal">2 health</span>`);
             }
             break;
 
@@ -1614,63 +1713,75 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
                     buffedUnits++;
                 }
             });
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Battle Cry</span> giving <span class="buff">+1 Attack</span> to ${buffedUnits} minions`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Battle Cry</span> giving <span class="buff">+1 Attack</span> to ${buffedUnits} minions`);
             break;
 
         case 'Soothing Return':
-            var validTargets = opponent.field.filter(unit => unit !== null);
-            if (validTargets.length > 0) {
-                var randomTarget = validTargets[Math.floor(random() * validTargets.length)];
-                // Vrátíme kartu do ruky
-                if (opponent.hand.length < 10) {
-                    opponent.hand.push(randomTarget);
-                    // Odstraníme kartu z pole
-                    opponent.field = opponent.field.filter(unit => unit.id !== randomTarget.id);
+            // Vybraná nepřátelská jednotka se vrátí do ruky svého původního vlastníka
+            // (i když ji soupeř jen dočasně ukradl) jako karta ve výchozím stavu.
+            // Do plné ruky se nevejde: zničí se. Léčení hrdiny proběhne vždy.
+            if (aimed) {
+                const returned = aimed.unit;
+                const ownerIndex = returned.temporaryOwnerChange ? returned.originalOwner : opponentIndex;
+                const owner = newState.players[ownerIndex];
+                if (owner.hand.length < 10) {
+                    const card = freshUnitCard(returned);
+                    owner.hand.push(card);
+                    opponent.field = opponent.field.filter(unit => unit !== returned);
                     E.record(newState, 'unitReturnedToHand', newState.eventLog && {
-                        unit: E.unitEntity(randomTarget, opponentIndex),
-                        player: E.SIDES[opponentIndex],
-                        card: E.cardView(randomTarget, opponentIndex),
-                        handIndex: E.handPosition(newState, opponent.hand, randomTarget),
+                        unit: E.unitEntity(returned, opponentIndex),
+                        player: E.SIDES[ownerIndex],
+                        card: E.cardView(card, ownerIndex),
+                        handIndex: E.handPosition(newState, owner.hand, card),
                         source: src
                     });
-                    // Vyléčíme hrdinu
-                    var heroBefore = player.hero.health;
-                    player.hero.health = Math.min(30, player.hero.health + 3);
-                    E.heroHealed(newState, playerIndex, heroBefore, src);
-
-                    addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Soothing Return</span>, returning <span class="spell-name">${randomTarget.name}</span> to hand and restoring <span class="heal">3 health</span>`);
+                    addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Soothing Return</span>, returning <span class="spell-name">${returned.name}</span> to hand and restoring <span class="heal">3 health</span>`);
+                } else {
+                    damageUnit(returned, returned.health, true);
+                    addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Soothing Return</span>; <span class="spell-name">${returned.name}</span> was destroyed because the hand was full`);
                 }
             }
+            var heroBefore = player.hero.health;
+            player.hero.health = Math.min(30, player.hero.health + 3);
+            E.heroHealed(newState, playerIndex, heroBefore, src);
             break;
 
         case 'Death Touch':
-            var validTargets = opponent.field.filter(unit => unit !== null);
-            if (validTargets.length > 0) {
-                var randomTarget = validTargets[Math.floor(random() * validTargets.length)];
+            if (aimed) {
+                var randomTarget = aimed.unit;
                 // Odstraníme kartu z pole
                 var afterEffectFunc = handleUnitDamage(randomTarget, randomTarget.health, opponent, playerIndex, newState,true, src);
                 if (afterEffectFunc) afterEffectFunc();             
                 
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Death Touch</span>, destroying <span class="spell-name">${randomTarget.name}</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Death Touch</span>, destroying <span class="spell-name">${randomTarget.name}</span>`);
             }
             break;
 
         case 'Unity Strike':
             var friendlyMinions = player.field.filter(unit => unit !== null).length;
             var damage = friendlyMinions;
+            if (aimed.kind === 'unit') {
+                spellOnUnit('Unity Strike', damage);
+                break;
+            }
             opponent.hero.health = Math.max(0, opponent.hero.health - damage);
             E.heroDamaged(newState, opponentIndex, damage, src);
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Unity Strike</span> dealing <span class="damage">${damage} damage</span> based on friendly minions`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Unity Strike</span> dealing <span class="damage">${damage} damage</span> based on friendly minions`);
             break;
 
         case 'Source Healing':
             var totalMinions = player.field.filter(unit => unit !== null).length + 
                                opponent.field.filter(unit => unit !== null).length;
             var healAmount = totalMinions;
+            if (aimed.kind === 'unit') {
+                const healed = healUnit(newState, aimed.unit, playerIndex, healAmount, src);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Source Healing</span> restoring <span class="heal">${healed} health</span> to <span class="spell-name">${aimed.unit.name}</span>`);
+                break;
+            }
             var heroBefore = player.hero.health;
             player.hero.health = Math.min(30, player.hero.health + healAmount);
             E.heroHealed(newState, playerIndex, heroBefore, src);
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Source Healing</span> restoring <span class="heal">${healAmount} health</span> based on total minions`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Source Healing</span> restoring <span class="heal">${healAmount} health</span> based on total minions`);
             break;
 
         case 'Mystic Reversal':
@@ -1701,45 +1812,23 @@ function handleSpellEffects(card, player, opponent, state, playerIndex) {
             
             // Zničíme jednotky s 0 nebo méně zdraví
             destroyedUnits.forEach(({unit}) => {
-                addCombatLogMessage(newState, `<span class="spell-name">${unit.name}</span> was destroyed after stat swap`);
+                addCombatLogMessage(newState, html`<span class="spell-name">${unit.name}</span> was destroyed after stat swap`);
             });
             
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mystic Reversal</span> swapping attack and health of ${swappedUnits} friendly minions`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> cast <span class="spell-name">Mystic Reversal</span> swapping attack and health of ${swappedUnits} friendly minions`);
             break;
     }
 
-    E.sweepDeaths(newState);
-     // Odstranění mrtvých jednotek
-    newState.players.forEach(player => {
-        const deadUnits = player.field.filter(unit => unit && unit.health <= 0).length;
-        newState.deadMinionsCount += deadUnits;
-
-        // Aktualizujeme cenu Ancient Colossus ve všech místech
-        newState.players.forEach(p => {
-            // V ruce
-            p.hand.forEach(card => {
-                if (card.name === 'Ancient Colossus') {
-                    card.manaCost = Math.max(1, 30 - newState.deadMinionsCount);
-                }
-            });
-            // V balíčku
-            p.deck.forEach(card => {
-                if (card.name === 'Ancient Colossus') {
-                    card.manaCost = Math.max(1, 30 - newState.deadMinionsCount);
-                }
-            });
-        });
-
-        // Odstraníme mrtvé jednotky
-        player.field = player.field.filter(unit => unit && unit.health > 0);
-    });
+    // Odstranění mrtvých jednotek
+    removeDeadUnits(newState);
 
     debugLog('Konec aplikace kouzla');
     return checkGameOver(newState);
 }
 
 // summonEvent: událost unitSummoned této jednotky (jen při záznamu událostí)
-function handleUnitEffects(card, player, opponent, state, playerIndex, summonEvent = null) {
+// target, rule: cíl battlecry zvolený při zahrání (TARGETING-PROPOSAL), null = bez cíle
+function handleUnitEffects(card, player, opponent, state, playerIndex, summonEvent = null, target = null, rule = null) {
     const newState = { ...state };
     const playerName = player.username;
     const opponentName = opponent.username;
@@ -1761,11 +1850,21 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
             taunt: Boolean(card.hasTaunt), divineShield: Boolean(card.hasDivineShield), frozen: Boolean(card.frozen)
         };
     }
+    // Zvolený cíl battlecry musí platit i těsně před účinkem (pojistka „fizzle")
+    const aimed = target && rule && T.stillValid(newState, playerIndex, rule, target) ? target : null;
+    let killedByBattlecry = false;
     // Ohlásí spuštění efektu při vyložení (jednou, před prvním viditelným účinkem)
     const announce = () => {
         if (!recording || announced) return;
         announced = true;
-        E.triggered(newState, card, cardOwner, 'onPlay');
+        E.triggered(newState, card, cardOwner, 'onPlay', T.targetFields(rule, aimed, targetEntity));
+    };
+    // Poškození zvolené nepřátelské jednotce; smrti se uklidí na konci
+    const damageUnit = (unit, amount) => {
+        announce();
+        const afterEffect = handleUnitDamage(unit, amount, opponent, playerIndex, newState, false, src);
+        if (afterEffect) afterEffect();
+        killedByBattlecry = true;
     };
     const drawFor = (owner, drawnCard) => {
         announce();
@@ -1798,19 +1897,24 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
 
     switch (card.name) {
         case 'Fire Elemental':
+            if (!aimed) break;
+            if (aimed.kind === 'unit') {
+                damageUnit(aimed.unit, 2);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Fire Elemental</span> dealing <span class="damage">2 damage</span> to <span class="spell-name">${aimed.unit.name}</span>`);
+                break;
+            }
             opponent.hero.health -= 2;
             heroDamage(opponentIndex, 2);
             newState.notification = {
                 message: `Fire Elemental dealt 2 damage to the ${opponentName}'s hero!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Fire Elemental</span> dealing <span class="damage">2 damage</span> to ${opponentName}'s hero`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Fire Elemental</span> dealing <span class="damage">2 damage</span> to ${opponentName}'s hero`);
             break;
 
         case 'Water Elemental':
-            if (opponent.field.length > 0) {
-                const randomIndex = Math.floor(random() * opponent.field.length);
-                const targetUnit = opponent.field[randomIndex];
+            if (aimed) {
+                const targetUnit = aimed.unit;
                 const wasFrozen = targetUnit.frozen;
                 targetUnit.frozen = true;
                 targetUnit.frozenLastTurn = false;
@@ -1819,7 +1923,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                     message: `Water Elemental froze enemy ${targetUnit.name}!`,
                     forPlayer: playerIndex
                 };
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Water Elemental</span> and <span class="freeze">froze</span> enemy <span class="spell-name">${targetUnit.name}</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Water Elemental</span> and <span class="freeze">froze</span> enemy <span class="spell-name">${targetUnit.name}</span>`);
             }
             break;
 
@@ -1835,12 +1939,18 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                         message: 'Nimble Sprite allowed you to draw a card!',
                         forPlayer: playerIndex
                     };
-                    addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Nimble Sprite</span> and <span class="draw">drew a card</span>`);
+                    addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Nimble Sprite</span> and <span class="draw">drew a card</span>`);
                 }
             }
             break;
 
         case 'Shadow Assassin':
+            if (!aimed) break;
+            if (aimed.kind === 'unit') {
+                damageUnit(aimed.unit, 2);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Shadow Assassin</span> dealing <span class="damage">2 damage</span> to <span class="spell-name">${aimed.unit.name}</span>`);
+                break;
+            }
             // Způsobí 2 poškození nepřátelskému hrdinovi při vyložení
             opponent.hero.health = Math.max(0, opponent.hero.health - 2);
             heroDamage(opponentIndex, 2);
@@ -1848,7 +1958,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 message: 'Shadow Assassin dealt 2 damage to enemy hero!',
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Shadow Assassin</span> dealing <span class="damage">2 damage</span> to ${opponentName}'s hero`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Shadow Assassin</span> dealing <span class="damage">2 damage</span> to ${opponentName}'s hero`);
             break;
 
         case 'Mana Wyrm':
@@ -1865,7 +1975,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 message: 'Time Weaver will heal all friendly characters at the end of your turn!',
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Time Weaver</span> with end of turn healing effect`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Time Weaver</span> with end of turn healing effect`);
             break;
 
         case 'Mana Leech':
@@ -1873,8 +1983,8 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
             break;
 
         case 'Mirror Entity':
-            if (opponent.field.length > 0) {
-                const randomUnit = opponent.field[Math.floor(random() * opponent.field.length)];
+            if (aimed) {
+                const randomUnit = aimed.unit;
                 card.attack = randomUnit.attack;
                 card.health = randomUnit.health;
                 card.maxHealth = randomUnit.health;
@@ -1882,7 +1992,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                     message: `Mirror Entity copied ${randomUnit.name}'s stats!`,
                     forPlayer: playerIndex
                 };
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Mirror Entity</span> copying enemy <span class="spell-name">${randomUnit.name}</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Mirror Entity</span> copying enemy <span class="spell-name">${randomUnit.name}</span>`);
             }
             break;
 
@@ -1892,7 +2002,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 message: `Mana Golem's attack set to ${card.attack}!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Mana Golem</span> with <span class="attack">${card.attack} attack</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Mana Golem</span> with <span class="attack">${card.attack} attack</span>`);
             break;
 
         case 'Spirit Healer':
@@ -1914,7 +2024,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                         message: `Drew ${randomSpell.name}!`,
                         forPlayer: playerIndex
                     };
-                    addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Spell Seeker</span> and <span class="draw">drew a spell</span>`);
+                    addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Spell Seeker</span> and <span class="draw">drew a spell</span>`);
                 }
             }
             break;
@@ -1929,7 +2039,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 message: `Arcane Guardian gained +${spellsInHand} health from spells in hand!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Arcane Guardian</span> with <span class="health">+${spellsInHand} bonus health</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Arcane Guardian</span> with <span class="health">+${spellsInHand} bonus health</span>`);
             break;
 
         case 'Healing Wisp':
@@ -1954,7 +2064,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
             player.overloadedMana = (player.overloadedMana || 0) + 2;
             announce();
             recordOverload(newState, playerIndex, 2, src);
-            addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> will be overloaded by <span class="mana">2</span> next turn`);
+            addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> will be overloaded by <span class="mana">2</span> next turn`);
             break;
 
         case 'Swift Guardian':
@@ -1998,7 +2108,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 message: 'Freezing Dragon froze all enemy units!',
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Freezing Dragon</span> and <span class="freeze">froze all enemy units</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Freezing Dragon</span> and <span class="freeze">froze all enemy units</span>`);
             break;
 
         case 'Celestial Healer':
@@ -2009,7 +2119,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 message: 'Celestial Healer restored 10 health to your hero!',
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Celestial Healer</span> restoring <span class="heal">10 health</span> to their hero`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Celestial Healer</span> restoring <span class="heal">10 health</span> to their hero`);
             break;
 
         case 'Arcane Scholar':
@@ -2027,7 +2137,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                         message: `Drew ${randomSpell.name}!`,
                         forPlayer: playerIndex
                     };
-                    addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Arcane Scholar</span> and <span class="draw">drew a random spell</span>`);
+                    addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Arcane Scholar</span> and <span class="draw">drew a random spell</span>`);
                 }
             }
             break;
@@ -2052,10 +2162,16 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 message: `Elven Commander buffed ${buffedUnits} friendly units!`,
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Elven Commander</span> giving <span class="buff">+1/+1</span> to ${buffedUnits} units`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Elven Commander</span> giving <span class="buff">+1/+1</span> to ${buffedUnits} units`);
             break;
 
         case 'Lava Golem':
+            if (!aimed) break;
+            if (aimed.kind === 'unit') {
+                damageUnit(aimed.unit, 3);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Lava Golem</span> dealing <span class="damage">3 damage</span> to <span class="spell-name">${aimed.unit.name}</span>`);
+                break;
+            }
             // Způsobí 3 poškození nepřátelskému hrdinovi
             opponent.hero.health = Math.max(0, opponent.hero.health - 3);
             heroDamage(opponentIndex, 3);
@@ -2063,7 +2179,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 message: 'Lava Golem dealt 3 damage to enemy hero!',
                 forPlayer: playerIndex
             };
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Lava Golem</span> dealing <span class="damage">3 damage</span> to enemy hero`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Lava Golem</span> dealing <span class="damage">3 damage</span> to enemy hero`);
             break;
 
         case 'Wolf Warrior':
@@ -2105,12 +2221,12 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 otherUnit.divineShieldProcessed = false;
                 keyword(otherUnit, playerIndex, 'divineShield', hadShield);
             }
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Ancient Protector</span> granting <span class="buff">Divine Shield</span> to adjacent minions`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Ancient Protector</span> granting <span class="buff">Divine Shield</span> to adjacent minions`);
             break;
 
         case 'Mana Golem Elite':
             card.attack = player.maxMana;
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Mana Golem Elite</span> with <span class="attack">${card.attack} attack</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Mana Golem Elite</span> with <span class="attack">${card.attack} attack</span>`);
             break;
 
         case 'Crystal Guardian':
@@ -2130,7 +2246,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
             card.attack += spellsInHand;
             card.health += spellsInHand;
             card.maxHealth = card.health;
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Spell Weaver</span> gaining <span class="buff">+${spellsInHand}/+${spellsInHand}</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Spell Weaver</span> gaining <span class="buff">+${spellsInHand}/+${spellsInHand}</span>`);
             break;
 
         case 'Unity Warrior':
@@ -2140,7 +2256,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 card.attack += bonus;
                 card.health += bonus;
                 card.maxHealth = card.health;
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Unity Warrior</span> gaining <span class="buff">+${bonus}/+${bonus}</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Unity Warrior</span> gaining <span class="buff">+${bonus}/+${bonus}</span>`);
             }
             break;
 
@@ -2155,7 +2271,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
             heroDamage(playerIndex, 5);
             // Nastavíme vlastnost pro sledování úmrtí jednotek
             card.gainAttackOnDeath = true;
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Blood Cultist</span> dealing <span class="damage">5 damage</span> to their hero`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Blood Cultist</span> dealing <span class="damage">5 damage</span> to their hero`);
             break;
 
         case 'Guardian Totem':
@@ -2171,7 +2287,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 player.field[fieldIndex + 1].hasTaunt = true;
                 keyword(player.field[fieldIndex + 1], playerIndex, 'taunt', hadTaunt);
             }
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Guardian Totem</span> granting <span class="buff">Taunt</span> to adjacent minions`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Guardian Totem</span> granting <span class="buff">Taunt</span> to adjacent minions`);
             break;
 
         case 'Soul Harvester':
@@ -2188,7 +2304,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
             heroBefore = player.hero.health;
             player.hero.health = Math.min(30, player.hero.health + healAmount);
             heroHeal(playerIndex, heroBefore);
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> <span class="spell-name">Holy Elemental</span> restored <span class="heal">${healAmount} health</span> to their hero`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> <span class="spell-name">Holy Elemental</span> restored <span class="heal">${healAmount} health</span> to their hero`);
             break;
 
         case 'Divine Healer':
@@ -2202,7 +2318,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
             player.field.forEach(unit => {
                 if (unit) {
                     const unitBefore = unit.health;
-                    unit.health = Math.min(unit.maxHealth, unit.health + healValue);
+                    unit.health = healedHealth(unit, healValue);
                     if (recording && unit !== card && unit.health > unitBefore) {
                         announce();
                         E.unitHealed(newState, unit, playerIndex, unitBefore, src);
@@ -2210,7 +2326,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 }
             });
             
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> <span class="spell-name">Divine Healer</span> restored <span class="heal">${healValue} health</span> to all friendly characters`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> <span class="spell-name">Divine Healer</span> restored <span class="heal">${healValue} health</span> to all friendly characters`);
             break;
 
         case 'Wise Oracle':
@@ -2225,7 +2341,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                         cardsDrawn++;
                     } else {
                         cardsBurned++;
-                        addCombatLogMessage(newState, `<span class="spell-name">${drawnCard.name}</span> was burned because hand was full`);
+                        addCombatLogMessage(newState, html`<span class="spell-name">${drawnCard.name}</span> was burned because hand was full`);
                     }
                     drawFor(playerIndex, drawnCard);
                 }
@@ -2233,17 +2349,17 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
             
             // Přidáme zprávu do combat logu
             if (cardsDrawn > 0) {
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Wise Oracle</span> and <span class="draw">drew ${cardsDrawn} cards</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Wise Oracle</span> and <span class="draw">drew ${cardsDrawn} cards</span>`);
             }
             if (cardsBurned > 0) {
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> burned ${cardsBurned} cards due to full hand`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> burned ${cardsBurned} cards due to full hand`);
             }
             break;
 
             case 'Divine Protector':
                 if (player.hero.health === 30) {
                     card.hasDivineShield = true;
-                    addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Divine Protector</span> gained <span class="buff">Divine Shield</span>`);
+                    addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Divine Protector</span> gained <span class="buff">Divine Shield</span>`);
                 }
                 else {card.hasDivineShield = false;}
                 break;
@@ -2254,7 +2370,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                     heroBefore = player.hero.health;
                     player.hero.health = Math.min(30, player.hero.health + 3);
                     heroHeal(playerIndex, heroBefore);
-                    addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Elendralis</span> gained <span class="buff">Taunt</span> and restored <span class="heal">3 health</span>`);
+                    addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Elendralis</span> gained <span class="buff">Taunt</span> and restored <span class="heal">3 health</span>`);
                 }
                 else {card.hasTaunt = false;}
                 break;
@@ -2264,7 +2380,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                     card.attack += 1;
                     card.health += 1;
                     card.maxHealth += 1;
-                    addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Pride Hunter</span> gained <span class="buff">+1/+1</span>`);
+                    addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Pride Hunter</span> gained <span class="buff">+1/+1</span>`);
                 }
                 break;
 
@@ -2280,14 +2396,13 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                     break;          
 
         case 'Frost Warden':
-            var availableTargets = opponent.field.filter(unit => unit);
-            if (availableTargets.length > 0) {
-                const randomTarget = availableTargets[Math.floor(random() * availableTargets.length)];
+            if (aimed) {
+                const randomTarget = aimed.unit;
                 const wasFrozen = randomTarget.frozen;
                 randomTarget.frozen = true;
                 randomTarget.frozenLastTurn = false;
                 freeze(randomTarget, opponentIndex, wasFrozen);
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Frost Warden</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Frost Warden</span> <span class="freeze">froze</span> enemy <span class="spell-name">${randomTarget.name}</span>`);
             }
             break;
 
@@ -2296,14 +2411,14 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 const randomIndex = Math.floor(random() * player.hand.length);
                 const discardedCard = player.hand.splice(randomIndex, 1)[0];
                 discard(discardedCard);
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Chaos Lord</span> discarded <span class="spell-name">${discardedCard.name}</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Chaos Lord</span> discarded <span class="spell-name">${discardedCard.name}</span>`);
             }
             break;
 
         case 'Blood Knight':
             player.hero.health = Math.max(0, player.hero.health - 2);
             heroDamage(playerIndex, 2);
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Blood Knight</span> dealt <span class="damage">2 damage</span> to their hero`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Blood Knight</span> dealt <span class="damage">2 damage</span> to their hero`);
             break;
             
         case 'Desperate Scout':
@@ -2316,14 +2431,14 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 const drawnCard = player.deck.pop();
                 if (player.hand.length < 10) {
                     player.hand.push(drawnCard);
-                    addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Desperate Scout</span> <span class="draw">drew a card</span>`);
+                    addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Desperate Scout</span> <span class="draw">drew a card</span>`);
                 } else {
-                    addCombatLogMessage(newState, `<span class="spell-name">${drawnCard.name}</span> was burned because hand was full`);
+                    addCombatLogMessage(newState, html`<span class="spell-name">${drawnCard.name}</span> was burned because hand was full`);
                 }
                 drawFor(playerIndex, drawnCard);
             }
 
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Desperate Scout</span> dealt <span class="damage">1 damage</span> to their hero`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Desperate Scout</span> dealt <span class="damage">1 damage</span> to their hero`);
             break;
 
         case 'Healing Sentinel':
@@ -2331,7 +2446,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
             heroBefore = player.hero.health;
             player.hero.health = Math.min(30, player.hero.health + healAmount);
             heroHeal(playerIndex, heroBefore);
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Healing Sentinel</span> restoring <span class="heal">${healAmount} health</span> to their hero`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Healing Sentinel</span> restoring <span class="heal">${healAmount} health</span> to their hero`);
             break;
 
         case 'Legion Commander':
@@ -2355,7 +2470,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                     E.unitSummoned(newState, recruit, playerIndex, 'summoned', src);
                 }
             }
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Legion Commander</span> summoning ${emptySpaces} <span class="spell-name">Recruits</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Legion Commander</span> summoning ${emptySpaces} <span class="spell-name">Recruits</span>`);
             break;
 
         case 'Mind Mimic':
@@ -2367,7 +2482,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                     announce();
                     E.cardAddedToHand(newState, playerIndex, mimicCopy, 'copied', src, 'owner');
                 }
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Mind Mimic</span> copying a card from opponent's hand`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}</span> played <span class="spell-name">Mind Mimic</span> copying a card from opponent's hand`);
             }
             break;
 
@@ -2380,7 +2495,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
         case 'Rune Defender':
             if (player.hero.health === 30) {
                 card.hasTaunt = true;
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> <span class="spell-name">Rune Defender</span> gained <span class="buff">Taunt</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${playerName}'s</span> <span class="spell-name">Rune Defender</span> gained <span class="buff">Taunt</span>`);
             }
             else {card.hasTaunt = false;}
             break;
@@ -2396,7 +2511,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
             heroBefore = opponent.hero.health;
             opponent.hero.health = Math.min(30, opponent.hero.health + 5);
             heroHeal(opponentIndex, heroBefore);
-            addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Merciful Protector</span> restored <span class="heal">5 health</span> to enemy hero`);
+            addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Merciful Protector</span> restored <span class="heal">5 health</span> to enemy hero`);
             break;
 
         // Mana Benefactor - přidání many nepříteli v příštím kole
@@ -2408,7 +2523,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                     player: E.SIDES[opponentIndex], amount: 1, total: opponent.nextTurnExtraMana, source: src
                 });
             }
-            addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Mana Benefactor</span> will grant enemy <span class="mana">1 extra mana crystal</span> next turn`);
+            addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Mana Benefactor</span> will grant enemy <span class="mana">1 extra mana crystal</span> next turn`);
             break;
 
         // Tactical Scout - Draw a card when played if your hero has more health than opponent's hero
@@ -2417,9 +2532,9 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 var drawnCard = player.deck.pop();
                 if (player.hand.length < 10) {
                     player.hand.push(drawnCard);
-                    addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Tactical Scout</span> <span class="draw">drew a card</span>`);
+                    addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Tactical Scout</span> <span class="draw">drew a card</span>`);
                 } else {
-                    addCombatLogMessage(newState, `<span class="spell-name">${drawnCard.name}</span> was burned because hand was full`);
+                    addCombatLogMessage(newState, html`<span class="spell-name">${drawnCard.name}</span> was burned because hand was full`);
                 }
                 drawFor(playerIndex, drawnCard);
             }
@@ -2432,7 +2547,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 card.attack += frozenCount;
                 card.health += frozenCount;
                 card.maxHealth = card.health;
-                addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Frost Harvester</span> gained <span class="buff">+${frozenCount}/+${frozenCount}</span>`);
+                addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Frost Harvester</span> gained <span class="buff">+${frozenCount}/+${frozenCount}</span>`);
             }
             break;
 
@@ -2460,7 +2575,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
 
             if (tauntCount > 0) {
                 card.health += tauntCount;
-                addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Taunt Collector</span> removed <span class="buff">${tauntCount} Taunts</span> and gained <span class="buff">+${tauntCount} Health</span>`);
+                addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Taunt Collector</span> removed <span class="buff">${tauntCount} Taunts</span> and gained <span class="buff">+${tauntCount} Health</span>`);
             }
             break;
 
@@ -2475,10 +2590,10 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 }
                 drawFor(playerIndex, drawnCard);
                 if (player.hand.includes(drawnCard)) {
-                    addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Dark Scholar</span> dealt <span class="damage">2 damage</span> to their hero and <span class="draw">drew a card</span>`);
+                    addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Dark Scholar</span> dealt <span class="damage">2 damage</span> to their hero and <span class="draw">drew a card</span>`);
                 }
                 else {
-                    addCombatLogMessage(newState, `<span class="spell-name">${drawnCard.name}</span> was burned because hand was full`);
+                    addCombatLogMessage(newState, html`<span class="spell-name">${drawnCard.name}</span> was burned because hand was full`);
                 }
             }
             break;
@@ -2492,10 +2607,10 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 }
                 drawFor(playerIndex, drawnCard);
                 if (player.hand.includes(drawnCard)) {
-                    addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Vigilant Guard</span> <span class="draw">drew a card</span>`);
+                    addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Vigilant Guard</span> <span class="draw">drew a card</span>`);
                 }
                 else {
-                    addCombatLogMessage(newState, `<span class="spell-name">${drawnCard.name}</span> was burned because hand was full`);
+                    addCombatLogMessage(newState, html`<span class="spell-name">${drawnCard.name}</span> was burned because hand was full`);
                 }
             }
             break;
@@ -2508,7 +2623,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
             if (totalMinions === 0) {
                 card.hasDivineShield = true;
                 card.hasTaunt = true;
-                addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Lone Protector</span> gained <span class="buff">Divine Shield</span> and <span class="buff">Taunt</span>`);
+                addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Lone Protector</span> gained <span class="buff">Divine Shield</span> and <span class="buff">Taunt</span>`);
             }
             else {
                 card.hasDivineShield = false;
@@ -2526,14 +2641,14 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                     }
                     drawFor(playerIndex, drawnCard);
                     if (player.hand.includes(drawnCard)) {
-                        addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Wisdom Seeker</span> <span class="draw">drew a card</span>`);
+                        addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Wisdom Seeker</span> <span class="draw">drew a card</span>`);
                     } else {
-                        addCombatLogMessage(state, `<span class="spell-name">${drawnCard.name}</span> was burned because hand was full`);
+                        addCombatLogMessage(state, html`<span class="spell-name">${drawnCard.name}</span> was burned because hand was full`);
                     }
                 }
             } else {
                 card.hasTaunt = true;
-                addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Wisdom Seeker</span> gained <span class="buff">Taunt</span>`);
+                addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Wisdom Seeker</span> gained <span class="buff">Taunt</span>`);
             }
             break;
             
@@ -2547,7 +2662,7 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 announce();
                 E.cardsShuffledIntoDeck(newState, playerIndex, [echoWarriorCopy], src);
             }
-            addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Echo Warrior</span> shuffled a copy of itself into their deck`);
+            addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Echo Warrior</span> shuffled a copy of itself into their deck`);
             break;
 
         // Chaos Imp efekt
@@ -2556,12 +2671,14 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
                 const randomCardIndex = Math.floor(random() * player.hand.length);
                 const destroyedCard = player.hand.splice(randomCardIndex, 1)[0];
                 discard(destroyedCard);
-                addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Chaos Imp</span> destroyed <span class="spell-name">${destroyedCard.name}</span> from their hand`);
+                addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Chaos Imp</span> destroyed <span class="spell-name">${destroyedCard.name}</span> from their hand`);
             }
             break;
         }
 
     if (recording) recordSelfChanges(newState, card, cardOwner, before, summonEvent, announce, src);
+    // Battlecry mohl zabít nepřátelskou jednotku
+    if (killedByBattlecry) removeDeadUnits(newState);
 
     return newState;
 }
@@ -2613,14 +2730,26 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
         // Aplikujeme efekt
         return handleHandOfFate(state, playerIndex);
     }
+
+    // Karta s vybraným cílem: všechno (i cíl) se ověří dřív, než se cokoli změní
+    // nebo zaplatí. Ostatní karty se kontrolují jako dřív níže.
+    const rule = T.cardTargeting(card);
+    let chosenTarget = null;
+    if (rule && rule.mode === 'chosen') {
+        const playError = getPlayError(newState, playerIndex, cardIndex, target ?? null);
+        if (playError) return refusal(newState, playerIndex, playError);
+        chosenTarget = T.checkTarget(newState, playerIndex, rule, target ?? null).target;
+    }
+    const targetInfo = T.targetFields(rule, chosenTarget, targetEntity);
+
     // Pokud hráč zahrál jinou kartu než Hand of Fate ve svém prvním tahu,
     // odstraníme Hand of Fate z jeho ruky a přidáme Fate Token
     // (nezdařený pokus o kartu, na kterou nemá manu, se nepočítá)
-    else if (player.maxMana === 1 && player.mana >= card.manaCost) {
+    if (player.maxMana === 1 && player.mana >= card.manaCost) {
         const handOfFateIndex = player.hand.findIndex(c => c.name === 'Hand of Fate');
         if (handOfFateIndex !== -1) {
             const handOfFate = player.hand.splice(handOfFateIndex, 1)[0];
-            addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Hand of Fate</span> was transformed into a <span class="spell-name">Fate Token</span>`);
+            addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Hand of Fate</span> was transformed into a <span class="spell-name">Fate Token</span>`);
             const fateToken = new SpellCard(
                 uniqueId('fateToken'),
                 'Fate Token',
@@ -2673,7 +2802,7 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
         }
 
         // Přidáme log zprávu
-        addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> played a <span class="spell-name">Secret</span>`);
+        addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> played a <span class="spell-name">Secret</span>`);
 
         return newState;
     }
@@ -2695,7 +2824,7 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
         // Pokud je místo, teprve pak odečteme manu a zahrajeme kartu
         const manaBefore = player.mana;
         player.mana -= card.manaCost;
-        recordCardPlayed(newState, playerIndex, card, card.manaCost);
+        recordCardPlayed(newState, playerIndex, card, card.manaCost, 'public', 0, targetInfo);
         player.hand.splice(cardIndex, 1);
         E.manaChanged(newState, playerIndex, manaBefore, 'cardPlayed', newState.eventLog && E.cardEntity(card, playerIndex));
 
@@ -2711,7 +2840,7 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
         const summonEvent = E.unitSummoned(newState, card, playerIndex, 'played', null);
 
         // Přidáme log zprávu o vyložení jednotky
-        addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> played <span class="spell-name">${card.name}</span> (${card.attack}/${card.health})`);
+        addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> played <span class="spell-name">${card.name}</span> (${card.attack}/${card.health})`);
 
         let {updatedState, shouldContinue} = checkAndActivateSecrets(newState, 'unit_played', {
             playerIndex,
@@ -2724,7 +2853,7 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
         }
 
         // Aplikujeme efekty jednotky při vyložení
-        const stateWithEffects = handleUnitEffects(card, player, opponent, updatedState, playerIndex, summonEvent);
+        const stateWithEffects = handleUnitEffects(card, player, opponent, updatedState, playerIndex, summonEvent, chosenTarget, rule);
         
         return checkGameOver(stateWithEffects);
     } else if (card instanceof SpellCard) {
@@ -2748,7 +2877,7 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
         const manaBefore = player.mana;
         player.mana -= extraCost + (card.name === 'Mana Surge' ? 0 : card.manaCost);
         if (newState.eventLog) {
-            recordCardPlayed(newState, playerIndex, card, manaBefore - player.mana, 'public', extraCost);
+            recordCardPlayed(newState, playerIndex, card, manaBefore - player.mana, 'public', extraCost, targetInfo);
             // Kouzlo leží v ruce enginu, dokud se nevyhodnotí; klient ho už v ruce nemá
             newState.eventLog.limbo.add(card);
             E.manaChanged(newState, playerIndex, manaBefore, 'cardPlayed', E.cardEntity(card, playerIndex));
@@ -2765,11 +2894,16 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
         if (!shouldContinue) {
             return updatedState;
         }
+        // Spell Reflector zabil sesílajícího: hra končí dřív, než kouzlo dopadne
+        if (updatedState.gameOver) {
+            player.hand.splice(cardIndex, 1);
+            return updatedState;
+        }
 
-        E.record(newState, 'spellCast', newState.eventLog && { player: E.SIDES[playerIndex], card: E.cardView(card, playerIndex) });
+        E.record(newState, 'spellCast', newState.eventLog && { player: E.SIDES[playerIndex], card: E.cardView(card, playerIndex), ...targetInfo });
 
         // Aplikujeme efekt kouzla
-        const spellResult = handleSpellEffects(card, player, opponent, updatedState, playerIndex);
+        const spellResult = handleSpellEffects(card, player, opponent, updatedState, playerIndex, chosenTarget, rule);
 
         // Po úspěšném seslání kouzla aplikujeme efekt Spirit Healera
         if (spiritHealers.length > 0) {
@@ -2783,7 +2917,7 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
                 E.heroHealed(newState, playerIndex, heroBefore, newState.eventLog && E.unitEntity(healer, playerIndex));
             });
 
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Spirit Healer</span> restored <span class="heal">${healAmount} health</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Spirit Healer</span> restored <span class="heal">${healAmount} health</span>`);
         }
 
         player.hand.splice(cardIndex, 1);
@@ -2794,7 +2928,7 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
 }
 
 // Přidáme novou funkci pro použití hrdinské schopnosti
-function useHeroAbility(state, playerIndex) {
+function useHeroAbility(state, playerIndex, target = null) {
     debugLog('Začátek useHeroAbility:', {
         playerIndex,
         currentMana: state.players[playerIndex].mana,
@@ -2840,6 +2974,16 @@ function useHeroAbility(state, playerIndex) {
     }
 
 
+    // Schopnost s vybraným cílem: cíl se ověří před zaplacením (bez platného cíle
+    // schopnost nejde použít)
+    const rule = T.abilityTargeting(newState, playerIndex);
+    let chosenTarget = null;
+    if (rule) {
+        const checked = T.checkTarget(newState, playerIndex, rule, target ?? null);
+        if (checked.error) return refusal(newState, playerIndex, checked.error);
+        chosenTarget = checked.target;
+    }
+
     // Události: ohlášení schopnosti (jen u známých hrdinů, neznámý nic neudělá)
     const abilitySource = newState.eventLog ? E.heroEntity(playerIndex) : null;
     if (newState.eventLog && player.hero.id >= 1 && player.hero.id <= 6) {
@@ -2847,7 +2991,8 @@ function useHeroAbility(state, playerIndex) {
             player: E.SIDES[playerIndex],
             heroId: player.hero.id,
             abilityName: player.hero.abilityName || null,
-            cost: player.hero.abilityCost
+            cost: player.hero.abilityCost,
+            ...T.targetFields(rule, chosenTarget, targetEntity)
         });
     }
 
@@ -2856,13 +3001,18 @@ function useHeroAbility(state, playerIndex) {
         case 1: // Mage
             opponent.hero.health = Math.max(0, opponent.hero.health - 2);
             E.heroDamaged(newState, 1 - playerIndex, 2, abilitySource);
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Fireblast</span> dealing <span class="damage">2 damage</span> to enemy hero`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Fireblast</span> dealing <span class="damage">2 damage</span> to enemy hero`);
             break;
-        case 2: // Priest
+        case 2: // Priest: 2 zdraví vlastní postavě
+            if (chosenTarget.kind === 'unit') {
+                const healed = healUnit(newState, chosenTarget.unit, playerIndex, 2, abilitySource);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Lesser Heal</span> restoring <span class="heal">${healed} health</span> to <span class="spell-name">${chosenTarget.unit.name}</span>`);
+                break;
+            }
             var heroBefore = player.hero.health;
             player.hero.health = Math.min(30, player.hero.health + 2);
             E.heroHealed(newState, playerIndex, heroBefore, abilitySource);
-            addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Lesser Heal</span> restoring <span class="heal">2 health</span>`);
+            addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Lesser Heal</span> restoring <span class="heal">2 health</span>`);
             break;
         case 3: // Seer
             if (player.deck.length > 0) {
@@ -2872,49 +3022,46 @@ function useHeroAbility(state, playerIndex) {
                 }
                 E.cardTaken(newState, playerIndex, drawnCard, abilitySource);
                 if (player.hand.includes(drawnCard)) {
-                    addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Fortune Draw</span> and <span class="draw">drew a card</span>`);
+                    addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Fortune Draw</span> and <span class="draw">drew a card</span>`);
                 } else {
-                    addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Fortune Draw</span> but their hand was full`);
+                    addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Fortune Draw</span> but their hand was full`);
                 }
             } else {
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Fortune Draw</span> but their deck was empty`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Fortune Draw</span> but their deck was empty`);
             }
             break;
-        case 4: // Defender
-            const availableMinions = player.field.filter(unit => unit && !unit.hasTaunt);
-            if (availableMinions.length > 0) {
-                const randomMinion = availableMinions[Math.floor(random() * availableMinions.length)];
+        case 4: // Defender: Taunt vybrané vlastní jednotce bez Tauntu
+            if (chosenTarget) {
+                const randomMinion = chosenTarget.unit;
                 randomMinion.hasTaunt = true;
                 E.keywordChanged(newState, randomMinion, playerIndex, 'taunt', false, abilitySource);
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Protect</span> giving <span class="buff">Taunt</span> to <span class="spell-name">${randomMinion.name}</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Protect</span> giving <span class="buff">Taunt</span> to <span class="spell-name">${randomMinion.name}</span>`);
             } else {
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Protect</span> but had no valid targets`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Protect</span> but had no valid targets`);
             }
             break;
-        case 5: // Warrior
-            const availableMinionsBuff = player.field.filter(unit => unit);
-            if (availableMinionsBuff.length > 0) {
-                const randomMinion = availableMinionsBuff[Math.floor(random() * availableMinionsBuff.length)];
+        case 5: // Warrior: +1 útok vybrané vlastní jednotce
+            if (chosenTarget) {
+                const randomMinion = chosenTarget.unit;
                 randomMinion.attack += 1;
                 if (randomMinion.baseAttack !== undefined) {
                     randomMinion.baseAttack += 1;
                 }
                 E.statsChanged(newState, randomMinion, playerIndex, randomMinion.attack - 1, randomMinion.health, randomMinion.maxHealth, abilitySource);
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Battle Command</span> giving <span class="buff">+1 Attack</span> to <span class="spell-name">${randomMinion.name}</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Battle Command</span> giving <span class="buff">+1 Attack</span> to <span class="spell-name">${randomMinion.name}</span>`);
             } else {
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Battle Command</span> but had no valid targets`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Battle Command</span> but had no valid targets`);
             }
             break;
-        case 6: // Frost Mage
-            const availableMinionsFrost = opponent.field.filter(unit => unit);
-            if (availableMinionsFrost.length > 0) {
-                const randomMinion = availableMinionsFrost[Math.floor(random() * availableMinionsFrost.length)];
+        case 6: // Frost Mage: zmrazí vybranou nezmraženou nepřátelskou jednotku
+            if (chosenTarget) {
+                const randomMinion = chosenTarget.unit;
                 const wasFrozen = randomMinion.frozen;
                 randomMinion.frozen = true;
                 E.freezeApplied(newState, randomMinion, 1 - playerIndex, wasFrozen, abilitySource);
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Frost Nova</span> freezing <span class="spell-name">${randomMinion.name}</span>`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Frost Nova</span> freezing <span class="spell-name">${randomMinion.name}</span>`);
             } else {
-                addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Frost Nova</span> but had no valid targets`);
+                addCombatLogMessage(newState, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Frost Nova</span> but had no valid targets`);
             }
             break;
         default:
@@ -2965,7 +3112,7 @@ function handleHandOfFate(state, playerIndex) {
         });
     }
     
-    addCombatLogMessage(state, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Hand of Fate</span> to shuffle their hand back into their deck and draw new cards`);
+    addCombatLogMessage(state, html`<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}</span> used <span class="spell-name">Hand of Fate</span> to shuffle their hand back into their deck and draw new cards`);
     
     return state;
 }
@@ -3061,7 +3208,7 @@ function checkAndActivateSecrets(state, triggerType, data) {
     }
     
     // Přidáme log zprávu o odhalení tajné karty
-    addCombatLogMessage(newState, `<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Secret</span> was revealed: <span class="spell-name">${secret.name}</span>!`);
+    addCombatLogMessage(newState, html`<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Secret</span> was revealed: <span class="spell-name">${secret.name}</span>!`);
     
     // Přidáme animaci pro aktivaci secret karty
     newState.secretAnimation = {
@@ -3075,7 +3222,7 @@ function checkAndActivateSecrets(state, triggerType, data) {
         case 'Counterspell':
             if (triggerType === 'spell_played') {
                 // Pokud je to kouzlo, zrušíme jeho efekt
-                addCombatLogMessage(newState, `<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Counterspell</span> negated the spell!`);
+                addCombatLogMessage(newState, html`<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Counterspell</span> negated the spell!`);
                 shouldContinue = false;
                 E.record(newState, 'spellCountered', newState.eventLog && {
                     player: E.SIDES[playerIndex], card: E.cardEntity(data.card, playerIndex), source: secretSource
@@ -3105,7 +3252,7 @@ function checkAndActivateSecrets(state, triggerType, data) {
                 });
                 afterEffectFuncs.forEach(func => func());
                 
-                addCombatLogMessage(newState, `<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Explosive Trap</span> dealt <span class="damage">2 damage</span> to enemy hero and all enemy minions`);
+                addCombatLogMessage(newState, html`<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Explosive Trap</span> dealt <span class="damage">2 damage</span> to enemy hero and all enemy minions`);
                 
                 if (player.field[data.attackerIndex] && player.field[data.attackerIndex].health <= 0) {
                     attackerIsDead = true;
@@ -3145,9 +3292,9 @@ function checkAndActivateSecrets(state, triggerType, data) {
                     opponent.field.push(ambusher);
                     E.unitSummoned(newState, ambusher, opponentIndex, 'summoned', secretSource);
                     
-                    addCombatLogMessage(newState, `<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Ambush</span> summoned a <span class="spell-name">3/2 Ambusher</span>`);
+                    addCombatLogMessage(newState, html`<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Ambush</span> summoned a <span class="spell-name">3/2 Ambusher</span>`);
                 } else {
-                    addCombatLogMessage(newState, `<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Ambush</span> failed to summon a minion - board is full`);
+                    addCombatLogMessage(newState, html`<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Ambush</span> failed to summon a minion - board is full`);
                 }
             }
             break;
@@ -3161,7 +3308,7 @@ function checkAndActivateSecrets(state, triggerType, data) {
                 const healAmount = opponent.hero.health - oldHealth;
                 E.heroHealed(newState, opponentIndex, oldHealth, secretSource);
                 
-                addCombatLogMessage(newState, `<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Soul Guardian</span> restored <span class="heal">${healAmount} health</span> to their hero`);
+                addCombatLogMessage(newState, html`<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Soul Guardian</span> restored <span class="heal">${healAmount} health</span> to their hero`);
             }
             break;
 
@@ -3180,9 +3327,9 @@ function checkAndActivateSecrets(state, triggerType, data) {
                         opponent.field.push(stolenUnit);
                         recordControlChanged(newState, stolenUnit, playerIndex, opponentIndex, 'phantomMirage', true, secretSource);
                         
-                        addCombatLogMessage(newState, `<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Phantom Mirage</span> took control of <span class="spell-name">${stolenUnit.name}</span> until the end of their next turn`);
+                        addCombatLogMessage(newState, html`<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Phantom Mirage</span> took control of <span class="spell-name">${stolenUnit.name}</span> until the end of their next turn`);
                     } else {
-                        addCombatLogMessage(newState, `<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Phantom Mirage</span> failed to take control - board is full`);
+                        addCombatLogMessage(newState, html`<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Phantom Mirage</span> failed to take control - board is full`);
                     }
                 }
             }
@@ -3202,18 +3349,18 @@ function checkAndActivateSecrets(state, triggerType, data) {
                     }
                     E.cardTaken(newState, opponentIndex, drawnCard, secretSource);
                     if (opponent.hand.includes(drawnCard)) {
-                        addCombatLogMessage(newState, `<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}</span> drew a card`);
+                        addCombatLogMessage(newState, html`<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}</span> drew a card`);
                     } else {
-                        addCombatLogMessage(newState, `<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}</span> burned a card - hand is full`);
+                        addCombatLogMessage(newState, html`<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}</span> burned a card - hand is full`);
                     }
                 }
                 
-                addCombatLogMessage(newState, `<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Spell Reflector</span> dealt <span class="damage">3 damage</span> to the enemy hero and drew a card`);
+                addCombatLogMessage(newState, html`<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">Spell Reflector</span> dealt <span class="damage">3 damage</span> to the enemy hero and drew a card`);
             }
             break;
             
         default:
-            addCombatLogMessage(newState, `<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">${secret.name}</span> was activated`);
+            addCombatLogMessage(newState, html`<span class="${opponentIndex === 0 ? 'player-name' : 'enemy-name'}">${opponent.username}'s</span> <span class="spell-name">${secret.name}</span> was activated`);
             break;
     }
     

@@ -319,8 +319,9 @@ function connectClients(game) {
     });
 }
 
-function startRecordedGame(sides) {
+function startRecordedGame(sides, prepare) {
     const game = createGame(sides);
+    if (prepare) prepare(game);
     game.turnNumber = 1;
     game.eventLog = new EventLog();
     game.eventLog.push('gameStarted', {});
@@ -334,6 +335,14 @@ function randomDeck(random, hero) {
     return { hero, cards: deck };
 }
 
+// Libovolný cíl z pohledu hráče na tahu, i neplatný (zmrazená jednotka, vlastní hrdina…)
+function randomRef(game, random) {
+    const side = random() < 0.5 ? 'self' : 'opponent';
+    const field = game.players[side === 'self' ? game.currentPlayer : 1 - game.currentPlayer].field;
+    if (field.length === 0 || random() < 0.3) return { kind: 'hero', owner: side };
+    return { kind: 'unit', owner: side, instanceId: field[Math.floor(random() * field.length)].instanceId };
+}
+
 // Občas i nesmyslný tah, jaký může poslat klient (engine ho má odmítnout beze stop v událostech)
 function randomMove(game, random) {
     const player = game.players[game.currentPlayer];
@@ -341,7 +350,12 @@ function randomMove(game, random) {
     if (random() < 0.15) {
         const roll = random();
         if (roll < 0.4 && player.hand.length > 0) {
-            return { type: 'playCard', cardIndex: Math.floor(random() * player.hand.length), destinationIndex: Math.floor(random() * (player.field.length + 1)) };
+            return {
+                type: 'playCard',
+                cardIndex: Math.floor(random() * player.hand.length),
+                destinationIndex: Math.floor(random() * (player.field.length + 1)),
+                target: random() < 0.5 ? randomRef(game, random) : undefined
+            };
         }
         if (roll < 0.8 && player.field.length > 0) {
             const isHeroTarget = opponent.field.length === 0 || random() < 0.5;
@@ -352,7 +366,7 @@ function randomMove(game, random) {
                 isHeroTarget
             };
         }
-        return { type: 'heroAbility' };
+        return { type: 'heroAbility', target: random() < 0.5 ? randomRef(game, random) : undefined };
     }
     const actions = getActions(game);
     if (actions.length === 0 || random() < 0.08) return null;
@@ -361,15 +375,15 @@ function randomMove(game, random) {
 
 function applyMove(game, move) {
     const index = game.currentPlayer;
-    if (move.type === 'playCard') return playCardCommon(game, index, move.cardIndex, null, move.destinationIndex);
+    if (move.type === 'playCard') return playCardCommon(game, index, move.cardIndex, move.target || null, move.destinationIndex);
     if (move.type === 'attack') return attack(move.attackerIndex, move.targetIndex, move.isHeroTarget)(game);
-    return useHeroAbility(game, index);
+    return useHeroAbility(game, index, move.target || null);
 }
 
-function playRecordedGame(sides, seed, chooseMove, onEvent) {
+function playRecordedGame(sides, seed, chooseMove, onEvent, prepare) {
     const random = createRandom(seed);
     return withRandom(random, () => {
-        let { game, clients } = startRecordedGame(sides);
+        let { game, clients } = startRecordedGame(sides, prepare);
         clients.forEach(client => { client.onEvent = onEvent; });
         const seen = new Set();
         for (let turn = 1; turn <= 80 && !game.gameOver; turn++) {
@@ -399,14 +413,23 @@ test('Z událostí jde přesně složit stav, který server posílá (náhodné 
     for (let seed = 1; seed <= 120; seed++) {
         const random = createRandom(seed * 7919);
         const sides = [0, 1].map(index => ({ deck: randomDeck(random, heroKeys[(seed + index) % heroKeys.length]) }));
-        const result = playRecordedGame(sides, seed, randomMove, event => types.add(event.type));
+        // Každá desátá hra s krátkými balíčky, aby došlo i na únavu
+        const prepare = seed % 10 === 0 ? game => game.players.forEach(player => { player.deck.length = Math.min(player.deck.length, 4); }) : undefined;
+        const result = playRecordedGame(sides, seed, randomMove, event => {
+            types.add(event.type);
+            if (event.targetMode) types.add(`${event.type}:${event.targetMode}:${event.target ? event.target.kind : '-'}`);
+        }, prepare);
         result.seen.forEach(name => seen.add(name));
     }
     // Kontrola, že test opravdu prošel většinu událostí
     for (const type of ['cardDrawn', 'cardBurned', 'unitSummoned', 'spellCast', 'secretSet', 'secretTriggered', 'damage', 'heal',
         'statsChanged', 'keywordGained', 'keywordLost', 'divineShieldBroken', 'unitDied', 'controlChanged', 'unitTransformed',
         'cardAddedToHand', 'cardsShuffledIntoDeck', 'handRedrawn', 'cardTransformed', 'triggered', 'attackDeclared', 'fatigue',
-        'heroAbilityUsed', 'overloadScheduled', 'bonusManaScheduled', 'cardStolen', 'gameOver']) {
+        'heroAbilityUsed', 'overloadScheduled', 'bonusManaScheduled', 'cardStolen', 'unitReturnedToHand', 'gameOver',
+        // Zvolené cíle kouzel, battlecry a schopností (na hrdinu i na jednotku) a náhodné cíle
+        'cardPlayed:chosen:hero', 'cardPlayed:chosen:unit', 'spellCast:chosen:hero', 'spellCast:chosen:unit',
+        'triggered:chosen:hero', 'triggered:chosen:unit', 'heroAbilityUsed:chosen:hero', 'heroAbilityUsed:chosen:unit',
+        'cardPlayed:random:-', 'spellCast:random:-']) {
         assert.ok(types.has(type), `žádná událost ${type}`);
     }
 });
@@ -569,7 +592,7 @@ test('Tajná karta: soupeř ji vidí až při spuštění, pak efekt a cíle', (
 
 test('Counterspell zruší kouzlo: kouzlo je zahrané, ale neseslané', () => {
     const state = recorded(createState({ hand: ['Fireball'] }, { secrets: ['Counterspell'] }));
-    const after = playCardCommon(state, 0, 0, null);
+    const after = playCardCommon(state, 0, 0, { kind: 'hero', owner: 'opponent' });
     const events = view(after);
     assert.deepEqual(types(events), ['cardPlayed', 'manaChanged', 'secretTriggered', 'spellCountered']);
     assert.equal(events[3].card.instanceId, events[0].card.instanceId);
@@ -601,7 +624,9 @@ test('Efekty na konci tahu mají zdroj a jdou po konci tahu', () => {
 test('Mind Control přesune jednotku i s identitou a nese cíl', () => {
     const state = recorded(createState({ hand: ['Mind Control'] }, { field: ['Earth Golem'] }));
     const [golem] = state.players[1].field;
-    const after = playCardCommon(state, 0, 0, null);
+    const after = playCardCommon(state, 0, 0, { kind: 'unit', owner: 'opponent', instanceId: golem.instanceId });
+    const played = view(after).find(event => event.type === 'cardPlayed');
+    assert.deepEqual([played.target, played.targetMode], [{ kind: 'unit', instanceId: golem.instanceId, owner: 'opponent' }, 'chosen']);
     const events = view(after, 1);
     const control = events.find(event => event.type === 'controlChanged');
     assert.deepEqual(control.unit, { kind: 'unit', instanceId: golem.instanceId, owner: 'opponent' });
@@ -784,7 +809,7 @@ test('Dva Spirit Healeři: každý léčí zvlášť a výsledek je stejný jako
     for (const health of [10, 27, 30]) {
         const state = recorded(createState({ hand: ['Fireball'], field: ['Spirit Healer', 'Spirit Healer'], health }, {}));
         const healers = state.players[0].field.map(unit => unit.instanceId);
-        const after = withRandom(createRandom(1), () => playCardCommon(state, 0, 0, null));
+        const after = withRandom(createRandom(1), () => playCardCommon(state, 0, 0, { kind: 'hero', owner: 'opponent' }));
         assert.equal(after.players[0].hero.health, Math.min(30, health + 4));
         const events = view(after).slice(4);
         const expected = [];

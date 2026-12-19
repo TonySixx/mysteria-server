@@ -48,7 +48,7 @@ database (AI opponents: persona names); they are plain text.
 
 | `protocolVersion` | Client | Differences |
 |---|---|---|
-| missing or `1` | 1.x (**legacy**) | Exactly the 1.x messages: `notification` is a string, refusals of `joinGame` / `startAIGame` arrive on `error`, no `requestId` replies, `rewardEarned` only when something was earned, the 1.x AI pauses. |
+| missing or `1` | 1.x (**legacy**) | The 1.x message set: `notification` is a string, refusals of `joinGame` / `startAIGame` arrive on `error`, no `requestId` replies, `rewardEarned` only when something was earned, the 1.x AI pauses. The messages are not byte-identical to 1.x: they carry the additive fields of section 4, the combat log is escaped (seat 1 sees the name classes swapped to its own view), a draw has `winner: null`, refusals that 1.x sent on `error` arrive as a `gameState` notification (2.2), targets are chosen by the server (section 9) and Fireball and similar spells (Lightning Bolt, Hellfire, Unity Strike) still hit the enemy hero. |
 | `2` | 2.0 (**v2**) | `notification` is an object with a code, every intent can carry a `requestId` and is answered (2.3), `joinGameResponse` has the statuses `waiting` and `error`, `rewardEarned` after every game, faster AI pacing (10.10). |
 
 Everything else (events, the new state fields) is sent to both. `GameManager`
@@ -154,7 +154,7 @@ the unit stays on the board.
 |---|---|---|---|
 | `joinGame` | `{}` (old fields are ignored) | Start PvP matchmaking | Loads the player's loadout (deck, hero, card back; refused e.g. without accepted terms) and queues the **account**. v2: `joinGameResponse { status: 'waiting' }`. When an opponent is found: `joinGameResponse { status: 'joined', gameId }` (legacy also `gameStarted`), then the first `gameState`. Refusal: v2 `joinGameResponse { status: 'error', code, message }`, legacy `error` (string). Codes in 3.1. |
 | `cancelSearch` | – | Leave the queue | Leaves the queue, also while the loadout is still loading; `searchCancelled` |
-| `startAIGame` | `{ difficulty?: 'easy' \| 'medium' \| 'hard' }` (unknown/missing = `medium`) | Start a game against the AI | Loads the loadout, cancels a running search, then `joinGameResponse { status: 'joined', gameId, isAIGame: true }` **before** the first `gameState`. Refusal: v2 `joinGameResponse { status: 'error', code, message, isAIGame: true }`, legacy `error { message: 'Failed to start AI game', details }`. |
+| `startAIGame` | `{ difficulty?: 'easy' \| 'medium' \| 'hard' }` (unknown/missing = `medium`) | Start a game against the AI | Refused with `already_searching` while the account searches (`cancelSearch` first) and with `already_in_game` while it has a game (3.1). Loads the loadout, then `joinGameResponse { status: 'joined', gameId, isAIGame: true }` **before** the first `gameState`. Refusal: v2 `joinGameResponse { status: 'error', code, message, isAIGame: true }`, legacy `error { message: 'Failed to start AI game', details }`. |
 | `attemptReconnect` | `{ lastEventSeq?: integer }` | After a reconnect of the socket | `reconnectedToGame` or `reconnectFailed` (section 6) |
 | `request_online_players` | – | Lobby | `online_players_update` **to the requester only** |
 | `playCard` | `{ cardIndex, destinationIndex?, target?, requestId? }` | Your turn | Plays `player.hand[cardIndex]`; a unit is inserted at board index `destinationIndex` (missing, or larger than the board: right end). For spells and secrets `destinationIndex` is ignored. `target`: section 9. |
@@ -208,7 +208,8 @@ receives nothing.
 * **v2:** the answer carries `notification { id, code, text }` and the reply
   `{ requestId, ok: false, code, text }` (2.3).
 * **legacy:** the answer carries the 1.x `notification` string where 1.x showed
-  one (the 1.x texts are kept, also the Czech ones). Requests that 1.x answered on
+  one. The texts are now the English texts of the codes below (1.x showed some in
+  Czech, e.g. "Nejste na tahu!" is now "Not your turn!"). Requests that 1.x answered on
   the `error` channel (attack or hero power outside your turn, hero power already
   used or without mana) are answered the same way now: a `gameState` with the
   text as `notification`. `endTurn` outside your turn, any game action after the
@@ -221,10 +222,19 @@ Token; that no longer happens.)
 
 All answers to rejected requests are rate-limited per player, in both dialects:
 the first is sent at once, then at most one per 250 ms; rejections within that
-window are merged into one answer at its end (with every reply and the latest
-reason). The client therefore always gets an answer, at most four per second. A
-pending answer is dropped when a normal `gameState` (for example the end of the
-game) has already delivered its replies.
+window are merged into one answer at its end, which carries **every** reply (none
+is dropped) and the first pending notification. The client therefore always gets
+an answer, at most four messages per second. A pending answer is not sent again
+when a normal `gameState` (for example the end of the game) has already delivered
+its replies.
+
+The number of requests is bounded before they reach the game, by the meta layer
+(`meta/guards.js`, per socket): game actions (`playCard`, `attack`,
+`useHeroAbility`, `endTurn`, `surrender`, `resync`) 20 at once, then 20 per
+second. A request over that limit never reaches the game and gets no reply of its
+own; the sender gets at most one `error { code: 'RATE_LIMITED', message }` per
+second for them, and a socket that keeps flooding is disconnected. A client that
+waits for each reply before sending the next request never reaches the limit.
 
 | `code` | Meaning |
 |---|---|
@@ -238,7 +248,7 @@ game) has already delivered its replies.
 | `TARGET_REQUIRED` | Targeting (section 9): a target must be chosen |
 | `INVALID_TARGET` | Targeting (section 9): the target is not one of `validTargets` |
 | `UNIT_FROZEN` | The attacker is frozen |
-| `UNIT_CANNOT_ATTACK` | The unit has attacked this turn or cannot attack yet |
+| `UNIT_CANNOT_ATTACK` | The unit has attacked this turn, cannot attack yet, or never attacks (its text says "Cannot attack", e.g. Ancient Guardian) |
 | `TAUNT_BLOCKS` | An enemy unit with Taunt must be attacked first |
 | `ABILITY_ALREADY_USED` | The hero power was used this turn |
 | `EMOTE_UNKNOWN` | Not one of the six emotes |
@@ -250,7 +260,7 @@ A client must accept codes it does not know and then show `text` (English).
 
 Every intent – `playCard`, `attack`, `useHeroAbility`, `endTurn`, `surrender`,
 `emote` – may carry `requestId`, an integer the client chooses (a counter). The
-server answers every intent of a v2 client exactly once:
+server answers every intent of a v2 client exactly once (within the request limit of 2.2):
 
 * **Accepted:** the sender's next `gameState` – the one that carries the action's
   events – contains `replies: [{ requestId, ok: true }]`. Without a `requestId`
@@ -260,15 +270,19 @@ server answers every intent of a v2 client exactly once:
 * `replyTo` is the `requestId` of the last entry in `replies` that has one, so a
   client that sends one request at a time can just compare it.
 * Several replies can arrive in one message (merged rejections, an AI turn in
-  between); they are in the order of the requests, at most 20.
+  between); they are in the order of the requests. Every request that reaches the
+  game (2.2: within the meta layer's limit) gets exactly one reply; none is
+  dropped or merged away.
 * Replies go only to the sender; the opponent gets the same events without them.
 * `emote`: accepted emotes are answered by the sender's copy of `emote`, which
   carries `replyTo`; rejected emotes like any other request (2.2).
 * `surrender`: the reply is in the final `gameState`.
 
-**`notification` (v2)** is `{ id, code?, text }` or `null`. Every notification
-is sent once: it appears in exactly one `gameState` of its receiver. `id` grows
-with every notification on the server. Most notifications answer a request
+**`notification` (v2)** is `{ id, code?, text }` or `null`. A notification is
+sent at most once: it appears in exactly one `gameState` of its receiver. When
+several arise before that `gameState` (merged rejections), the **first** one is
+sent and the later ones are not (their `code` and `text` are still in
+`replies`). `id` grows with every notification on the server. Most notifications answer a request
 (`code` as in 2.2); the engine also sends some for information ("Your spell
 was countered!", "All enemy units were frozen!"), without `code`. Legacy clients get the 1.x
 string instead.
@@ -299,32 +313,51 @@ meta layer additionally drops floods (`meta/guards.js`).
 | `rewardEarned` | see 3.3 | After the game end, once per human player per game |
 | `chatMessage` | `{ sender, message, timestamp, senderSide: 'self' \| 'opponent' }` | `senderSide` is relative to the receiver; also used by the AI character (`senderSide: 'opponent'`) |
 | `emote` | `{ player: Side, emote, replyTo? }` | 2.4 |
-| `online_players_update` | `[{ id, username, rank, status: 'online' \| 'searching' \| 'in_game' }]` | 3.2 |
+| `online_players_update` | `[{ id, username, rank, status: 'online' \| 'searching' \| 'in_game' }]` | The full list: answer to `request_online_players`; legacy clients also get it as the broadcast (3.2) |
+| `online_players_delta` | `{ changed: [{ id, username, rank, status }], removed: [id] }` | v2 only: what changed since the last broadcast (3.2) |
 | `error` | string, or `{ message, details }` | Legacy only: refused `joinGame` / `startAIGame` |
 
 ### 3.1 `joinGameResponse` errors
 
-| `code` | Meaning |
-|---|---|
-| `not_authenticated` | The socket has no user |
-| `already_in_game` | The account is in a running game (on any socket); finish it or reconnect |
-| `already_searching` | This socket is already in the queue |
-| `legal_acceptance_required`, `profile_missing`, … | The account cannot play yet; the code comes from the loadout (`docs/BACKEND-DESIGN.md` §9.2, §10) |
-| `server_error` | The loadout could not be loaded or the game could not be created |
+The `message` is a fixed English sentence per code; it never contains the text
+of a server error (a client may show it as is). The legacy `error` payload
+carries the same sentence (`details` for `startAIGame`).
+
+| `code` | `message` | Meaning |
+|---|---|---|
+| `not_authenticated` | Not authenticated. | The socket has no user |
+| `already_in_game` | You are already in a game. | The account has a game: running, being started, or waiting for it in the 30 s reconnect window (6.1). Finish it or `attemptReconnect`. Applies to `joinGame` and `startAIGame`. |
+| `already_searching` | You are already searching for a game. | `joinGame`: this socket is already in the queue. `startAIGame`: the account is searching (on any socket, also while its loadout loads); send `cancelSearch` first. |
+| `legal_acceptance_required`, `profile_missing`, … | You cannot play right now. | The account cannot play yet; the code comes from the loadout (`docs/BACKEND-DESIGN.md` §9.2, §10) |
+| `server_error` | The game could not be started. Please try again. | The loadout could not be loaded or the game could not be created; the details are only in the server log |
 
 The queue holds accounts, not sockets: an account is queued at most once (a newer
 socket takes the place of the older one, which gets `searchCancelled`), it is
-never matched with itself, and it can be in one game at a time (PvP or AI). The
-account is free for a new game as soon as its game ends.
+never matched with itself or with an account that has a game, and it can be in one
+game at a time (PvP or AI). The account is free for a new game as soon as its game
+ends. A socket that disconnects while its AI game is being started gets no game
+(the account is free at once); a socket that disconnects while its PvP game is
+being created starts in the 30 s reconnect window (6.1). When a matched pair cannot
+start because of one player's data, that player gets the refusal and the other
+stays in the queue (v2: `joinGameResponse { status: 'waiting' }` again). A legacy
+client never gets `{ status: 'waiting' }`.
 
 ### 3.2 Online players
 
 The online list is kept by the server from the game lifecycle: `searching` while
 queued (also while the loadout is loading), `in_game` from the start of a game
-to its end, `online` otherwise. `online_players_update` is broadcast when a
-status changes and when a player connects; `request_online_players` is answered
-to the requester only. A player stays in the list while any of their sockets is
-connected.
+to its end, `online` otherwise. A player stays in the list while any of their
+sockets is connected (a session takeover does not remove them for a moment).
+
+* `request_online_players` is answered with the full `online_players_update` to
+  the requester only (rate-limited by the meta layer). A v2 client asks once after
+  connecting.
+* Changes are broadcast only when something visible changed (a player appeared or
+  left, a `username`, `rank` or `status` changed), merged and at most once per
+  500 ms: v2 sockets get `online_players_delta { changed, removed }` (apply
+  `changed` as upserts by `id`, then delete `removed`), legacy sockets get the
+  full `online_players_update`. A status that changes and changes back within the
+  interval is not broadcast. No client message triggers a broadcast directly.
 
 ### 3.3 `rewardEarned`
 
@@ -399,8 +432,9 @@ Every `gameState` is the complete state as the receiver may see it. Fields marke
     "hero": { "name": "alice", "health": 24, "maxHealth": 30, "hasUsedAbility": false,
               "id": 1, "abilityName": "Fireblast", "abilityDescription": "Deal 2 damage to enemy hero",
               "abilityCost": 2, "image": "mage",
-              "abilityUsable": true },      // new, own hero only (4.1)
-    "hand":  [ /* full card objects, each with instanceId and "playable" (4.1) */ ],
+              "abilityUsable": true,        // new, own hero only (4.1)
+              "abilityTargeting": { "mode": "none", "required": false, "targetClass": null, "validTargets": [] } },  // new, own hero only (9)
+    "hand":  [ /* full card objects, each with instanceId, "playable" (4.1) and "targeting" (9) */ ],
     "field": [ /* full unit objects, each with instanceId, cannotAttack, sleeping, attackReady (4.1) */ ],
     "deck": 21,                     // number of cards
     "mana": 3, "maxMana": 7,
@@ -412,7 +446,7 @@ Every `gameState` is the complete state as the receiver may see it. Fields marke
     "secrets": [ /* your own secrets, full card objects */ ]
   },
   "opponent": {
-    "hero": { /* same shape as player.hero */ },
+    "hero": { /* like player.hero, without abilityUsable and abilityTargeting */ },
     "hand": [ { "id": "<random per message>", "instanceId": "Q1x…", "type": "unknown",
                 "isHidden": true, "name": "Hidden Card", "manaCost": 0 } ],
     "field": [ /* full unit objects */ ],
@@ -428,7 +462,7 @@ Every `gameState` is the complete state as the receiver may see it. Fields marke
   "notification": null,             // v2: { id, code?, text } (2.3); legacy: string (e.g. "Not enough mana!")
   "replies": [ { "requestId": 7, "ok": true } ],   // new, v2 sender only, only when there are replies (2.3)
   "replyTo": 7,                     // new, v2 sender only (2.3)
-  "combatLogMessages": [],          // legacy: sanitised HTML strings, do not render in 2.0
+  "combatLogMessages": [],          // v2: [{ message (plain text), segments, timestamp }]; legacy: escaped HTML (4.2)
   "animation": null,                // legacy: single animation of the last action (never for a rejected one)
   "secretAnimation": undefined      // legacy: present only when a secret fired
 }
@@ -447,10 +481,7 @@ identify the card); `id` now equals `instanceId` until the secret is revealed.
 
 `cardBack` is the slug of the card back each player had equipped when the game
 started (AI opponents and players without one: `sanctum-seal`); it does not
-change during the game. `combatLogMessages` only contain `<span class="…">`
-markup (everything else, including usernames, is escaped), and each player sees
-their own name with the class `player-name` and the opponent's with
-`enemy-name`.
+change during the game.
 
 ### 4.1 Hints for the receiver's own side
 
@@ -459,16 +490,18 @@ accept a request, so a client never has to re-implement the rules:
 
 | Field | Where | Meaning |
 |---|---|---|
-| `playable` | each card in `player.hand` | `playCard` with this card would be accepted now (your turn, mana including an enemy Spell Breaker's tax, board space, no duplicate secret, a spell that has something to affect). `false` outside your turn. Hand of Fate is always playable in your turn. |
+| `playable` | each card in `player.hand` | `playCard` with this card would be accepted now (your turn, mana including an enemy Spell Breaker's tax, board space, no duplicate secret, and for a spell with a chosen target at least one valid target, section 9: e.g. Frostbolt with no enemy minion is not playable, `NO_VALID_TARGET`). Spells without a chosen target are playable even when they would affect nothing (an area spell on an empty board), except where the engine refuses them (Mind Control and Mirror Image need room or a target). `false` outside your turn. Hand of Fate is always playable in your turn. |
 | `abilityUsable` | `player.hero` | `useHeroAbility` would be accepted now |
-| `cannotAttack` | every unit (both boards) | The unit never attacks (Ancient Guardian) |
-| `attackReady` | every unit (both boards) | It is the owner's turn and the unit may attack now (not frozen, has not attacked, not `cannotAttack`). Its attack may be 0, and Taunt still limits its targets. |
+| `cannotAttack` | every unit (both boards) | The unit never attacks: its card text says "Cannot attack" (Ancient Guardian). The engine refuses its attacks (`UNIT_CANNOT_ATTACK`), also after it returns from Phantom Mirage. |
+| `attackReady` | every unit (both boards) | It is the owner's turn and the engine would accept an attack of this unit now (not frozen, has not attacked, not `cannotAttack`); computed by the same function the engine uses. Its attack may be 0, and Taunt still limits its targets. |
 | `sleeping` | every unit (both boards) | It is the owner's turn and the unit cannot attack this turn although it has not attacked (it came into play unable to attack: Sleeping Giant, Rookie Guard, a unit taken by Mind Control, …). Units can otherwise attack in the turn they are played. |
 
-`playable` and `abilityUsable` are never sent for the opponent's cards or hero.
-Units also carry the engine flag `attackedOnTurn` (the `turnNumber` of their last
-attack); clients may ignore it. `test/hints.test.js` checks over random games that
-`playable` and `abilityUsable` are exactly what the engine accepts.
+`playable`, `abilityUsable`, `targeting` and `abilityTargeting` are never sent for
+the opponent's cards or hero. Units also carry the engine flag `attackedOnTurn`
+(the `turnNumber` of their last attack); clients may ignore it.
+`test/hints.test.js` checks over random games that `playable`, `abilityUsable`,
+every `validTargets` entry (and every other possible target) and `attackReady`
+(against every possible attack target) are exactly what the engine accepts.
 
 The legacy `animation` describes the last action and is sent only with the
 `gameState` that reports it (`null` afterwards). It exists only for an action that
@@ -476,6 +509,38 @@ happened: a refused play, attack or hero power has none (it used to name the car
 the player was not allowed to play). For a played secret its `card` is
 `{ id: 'secret-<time>', name: 'Secret', type: 'secret', manaCost, image: 'secretCard' }`
 without `instanceId`.
+
+### 4.2 Combat log
+
+The server never sends HTML to a v2 client. Each entry of `combatLogMessages` is
+`{ message, segments, timestamp }`: `message` is plain text and `segments` is the
+same text cut into `{ text, style }` pieces (`message` equals the concatenated
+`text`s). Render `text` as text, never as markup; names of players and cards are
+in it exactly as stored. `style` is `null` or one of this **closed list**:
+
+| `style` | Used for |
+|---|---|
+| `self-name` | The receiver's own name |
+| `opponent-name` | The opponent's name |
+| `spell-name` | A card or unit name |
+| `damage` | Damage amounts and damage phrases |
+| `heal` | Healing |
+| `buff` | Stat or keyword gains |
+| `draw` | Card draw |
+| `mana` | Mana |
+| `freeze` | Freezing |
+| `attack` | Attack values |
+| `health` | Health values |
+
+A new style would be a protocol change; until then a client should treat an
+unknown `style` like `null`. The 2.0 client can also build its log from events
+(section 5) and ignore this field.
+
+Legacy clients get `message` as HTML (1.x inserts it with `innerHTML`): the only
+markup is the `<span class="…">` of the server's templates; every interpolated
+value (player names, card names, numbers) is HTML-escaped, so a name can neither
+add markup nor close or open a `<span>`. Each player sees their own name with the
+class `player-name` and the opponent's with `enemy-name`.
 
 ---
 
@@ -667,8 +732,12 @@ A cause with no visible effect has `targets: []`.
      `gameState.events` holds every event after it;
    * otherwise (missing, not an integer, out of range) `events` is `[]` and the
      client must simply adopt the snapshot.
-   The opponent gets `opponentReconnected`. Without a game to return to the server
-   answers `reconnectFailed`.
+   The opponent gets `opponentReconnected`. If the game has already ended but is
+   still held by the server (5 s after the end), the answer is the same
+   `reconnectedToGame` with the final state (`gameOver: true`), followed by the
+   player's `rewardEarned` when it was already sent (otherwise it follows when
+   the result is recorded); the account is not reserved again. Without a game to
+   return to the server answers `reconnectFailed`.
 4. From then on the new socket receives normal `gameState` messages that continue
    the sequence.
 5. If the player does not return within 30 s, they **lose**: the game ends with
@@ -711,8 +780,10 @@ new game first drops its listeners for the previous one, and when a game is
 removed (5 s after its end) the server stops listening to its sockets for it.
 After a reconnect the old socket is unbound, so a stale connection can no longer
 play, attack, surrender or chat in that game. An account can be in only one game
-at a time (3.1); it is released as soon as the game ends, so the next game can
-start at once (it no longer waits for the 5 s removal).
+at a time (3.1), counting a game being started and a game waiting in the 30 s
+reconnect window; it is released as soon as the game ends, so the next game can
+start at once (it no longer waits for the 5 s removal). The emote limit (2.4)
+belongs to the seat, so a reconnect does not reset it.
 
 ---
 
@@ -1091,15 +1162,14 @@ Soothing Return. The card keeps its `instanceId` (and, as today, its damage).
 
 ## 9. Targeting
 
-Spells, hero powers and six battlecries target what the player chooses
-(`remake-design/TARGETING-PROPOSAL.md`, approved; the server implementation
-follows in the next delivery – until then every card behaves as `mode: 'none'`
-or `'random'` and `targeting` is not sent). This is the final wire format.
+Spells, hero powers and six battlecries hit the target the player chooses
+(`remake-design/TARGETING-PROPOSAL.md`, approved, with the b30 card values;
+rules in `game/targeting.js`). Implemented since delivery 2 of WP-SRV-GAME.
 
 **Hint in the receiver's own view** (never for the opponent's cards):
 
 ```jsonc
-// player.hand[i].targeting and player.hero.abilityTargeting
+// player.hand[i].targeting and player.hero.abilityTargeting (always present)
 { "mode": "chosen",                  // 'none' | 'random' | 'chosen'
   "required": true,                  // a playCard / useHeroAbility without target is rejected (TARGET_REQUIRED)
   "targetClass": "ENEMY_CHARACTER",  // ENEMY_MINION | ENEMY_CHARACTER | FRIENDLY_MINION | FRIENDLY_CHARACTER (null unless chosen)
@@ -1108,17 +1178,42 @@ or `'random'` and `targeting` is not sent). This is the final wire format.
 ```
 
 * `mode: 'none'` – no target or a fixed one (Fireblast always hits the enemy
-  hero, area spells); `'random'` – the server picks (Magic Arrows, Chaos Imp…);
-  `'chosen'` – the player picks one of `validTargets`.
+  hero, area spells, units without a targeted battlecry): `{ mode: 'none',
+  required: false, targetClass: null, validTargets: [] }`. `'random'` – the
+  server picks (same shape as `'none'`). `'chosen'` – the player picks one of
+  `validTargets`.
 * `validTargets` is complete and exact: the server accepts these and only these.
   A target the effect would not affect is not offered (Protect on a unit with
   Taunt, a freeze on a frozen unit, a heal on a character at full health).
-* Spells and hero powers with `mode: 'chosen'` always need a target; without a
-  valid one they are not `playable` / `abilityUsable` (`NO_VALID_TARGET`), and
-  nothing is paid.
-* A unit with a targeted battlecry is always playable; `required` is `true` when
-  it has valid targets (then the player must choose) and `false` when it has none
-  (the battlecry is skipped).
+* Spells and hero powers with `mode: 'chosen'` always need a target. Without a
+  valid one they are not `playable` / `abilityUsable` (`NO_VALID_TARGET`;
+  `required` stays `true` and `validTargets` is `[]`), and nothing is paid.
+* A unit with a targeted battlecry is always playable (if there is room).
+  `required` is `true` when it has valid targets (then the player must choose)
+  and `false` when it has none: the unit is played, the battlecry is skipped and a
+  sent `target` is ignored.
+
+| Card / power | `targetClass` | Effect on the target |
+|---|---|---|
+| Fireball, Lightning Bolt, Hellfire | ENEMY_CHARACTER | 6 / 3 / 10 damage |
+| Unity Strike | ENEMY_CHARACTER | Damage equal to your minions (needs at least one) |
+| Frostbolt | ENEMY_MINION | 3 damage and Freeze |
+| Holy Strike | ENEMY_MINION | 3 damage; your hero is healed by 2 in any case |
+| Death Touch | ENEMY_MINION | Destroy (ignores Divine Shield) |
+| Soothing Return | ENEMY_MINION | Returns it to its **owner's** hand (the original owner of a minion stolen by Phantom Mirage) as a fresh card with the same `instanceId`; into a full hand (10) it is destroyed. Your hero is healed by 3 in any case. |
+| Mind Control | ENEMY_MINION | You take control permanently (also of a minion the opponent only borrowed) |
+| Healing Touch | FRIENDLY_CHARACTER (damaged) | Restore 8 |
+| Source Healing | FRIENDLY_CHARACTER (damaged) | Restore one per minion on the board (needs at least one) |
+| Fire Elemental, Shadow Assassin, Lava Golem (battlecry) | ENEMY_CHARACTER | 2 / 2 / 3 damage |
+| Water Elemental, Frost Warden (battlecry) | ENEMY_MINION (not frozen) | Freeze |
+| Mirror Entity (battlecry) | ENEMY_MINION | Copy its Attack and Health |
+| Priest: Lesser Heal | FRIENDLY_CHARACTER (damaged) | Restore 2 |
+| Defender: Protect | FRIENDLY_MINION (without Taunt) | Taunt |
+| Warrior: Battle Command | FRIENDLY_MINION | +1 Attack |
+| Frost Mage: Frost Nova | ENEMY_MINION (not frozen) | Freeze |
+
+Random targets (`mode: 'random'`): Magic Arrows, Mind Copy, Mind Theft and the
+battlecries of Chaos Imp, Chaos Lord, Mind Mimic, Spell Seeker and Arcane Scholar.
 
 **Request.** `playCard` and `useHeroAbility` carry `target`, a viewer-relative
 entity reference:
@@ -1130,8 +1225,16 @@ entity reference:
 
 The server validates it against its own `validTargets` before anything is paid:
 missing when required → `TARGET_REQUIRED`; not in the set → `INVALID_TARGET`; a
-target for a card that takes none is ignored. Legacy clients cannot choose: for
-them the server picks a valid target itself (as 1.x did).
+target for a card that takes none is ignored. **Legacy clients** cannot choose: for
+them the server picks a valid target itself, as 1.x did (enemy-character effects
+hit the enemy hero; heals the own hero when it is damaged, otherwise a damaged
+friendly minion; minion effects a random valid minion). Those events say
+`targetMode: 'chosen'` like a player's choice.
+
+**Resolution.** If a counter-secret ends the game before the spell resolves (Spell
+Reflector killing the caster), the action ends there. If the chosen target is no
+longer valid when the effect resolves, the targeted part does nothing; fixed parts
+(the heal of Holy Strike and Soothing Return) still happen.
 
 **Result.** `cardPlayed`, `spellCast`, `heroAbilityUsed` and the battlecry's
 `triggered` carry `target: Ref` (the chosen target) and `targetMode:
@@ -1205,7 +1308,9 @@ replay guarantee still holds.
   Collector only draws when it kills while attacking.
 * A Phantom Mirage-taken unit still runs its on-play ability for the player who
   played it.
-* Soothing Return keeps damage, buffs and frozen on the returned card.
+* "+X Health" buffs (Taunt Collector, Zoxus, …) raise `health` but not
+  `maxHealth`, so such a unit can have `health > maxHealth`. Healing never lowers
+  it (before delivery 2 a heal silently cut it back to `maxHealth`).
 
 ---
 

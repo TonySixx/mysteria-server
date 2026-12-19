@@ -75,7 +75,8 @@ test('AI najde vítězný tah', () => {
         // Kombinace karty z ruky, schopnosti hrdiny a útoku
         () => createState(
             { hand: ['Shadow Assassin', 'Nimble Sprite'], field: ['Earth Golem'], mana: 5 },
-            { health: 12, field: ['Arcane Wisp'] }
+            // Shadow Assassin (b30: 3/2): battlecry 2 + Fireblast 2 + útoky 4 + 3
+            { health: 11, field: ['Arcane Wisp'] }
         )
     ];
     for (const build of builders) {

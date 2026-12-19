@@ -56,7 +56,7 @@ test('Spell Breaker nesebere manu za kouzlo, na které hráč nemá', () => {
 });
 
 test('Spell Breaker zdraží kouzlo o 1, když na něj mana je', () => {
-    const next = playCardCommon(createState({ hand: ['Fireball'], mana: 5 }, { field: ['Spell Breaker'] }), 0, 0);
+    const next = playCardCommon(createState({ hand: ['Fireball'], mana: 5 }, { field: ['Spell Breaker'] }), 0, 0, { kind: 'hero', owner: 'opponent' });
     assert.equal(next.players[0].mana, 0);
     assert.equal(next.players[1].hero.health, 24);
 });

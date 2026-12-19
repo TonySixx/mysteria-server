@@ -1,8 +1,41 @@
 # Changelog
 
+## [2026-12-19] Cílení kouzel, battlecry a schopností; bezpečnost zpráv
+### Přidáno
+- Kouzla, schopnosti hrdinů a šest battlecry míří na cíl, který hráč vybere (`remake-design/TARGETING-PROPOSAL.md`): Fireball, Lightning Bolt, Hellfire a Unity Strike na nepřátelskou postavu, Frostbolt, Holy Strike, Death Touch, Soothing Return a Mind Control na nepřátelskou jednotku, léčení na vlastní postavu; Fire Elemental, Shadow Assassin, Lava Golem, Water Elemental, Frost Warden, Mirror Entity; Lesser Heal, Protect, Battle Command a Frost Nova. Pravidla jsou v `game/targeting.js`
+- Stav hry nese u každé karty v ruce `targeting` a u hrdiny `abilityTargeting` (`mode`, `required`, `targetClass`, `validTargets`); `playCard` a `useHeroAbility` nesou `target`. Chybějící cíl = `TARGET_REQUIRED`, neplatný = `INVALID_TARGET`, vše se ověří dřív, než se cokoli zaplatí. Události `cardPlayed`, `spellCast`, `heroAbilityUsed` a `triggered` nesou `target` a `targetMode`
+- Klient 1.x cíl vybrat neumí: vybere ho server jako dřív (útok na hrdinu, léčení vlastního hrdiny) v samostatném modulu `game/legacyTargeting.js`, který jde se starým klientem smazat
+- AI vybírá cíle na všech obtížnostech (jedna akce na každý odlišný cíl); rozhodnutí trvá o málo déle (těžká: průměr 52 → 64 ms), daleko pod limitem
+- Hodnoty karet podle migrace b30 ve snímku karet pro AI (`game/ai/cardSnapshot.json`) a nástroj `scripts/card-snapshot.js`, který snímek přenese z migrace nebo načte z databáze (jen čtení)
+- Combat log pro klienta 2.0 je prostý text s úseky `{ text, style }` (uzavřený seznam stylů); HTML dostane jen klient 1.x
+- Hráči online pro klienta 2.0: změny jako rozdíl (`online_players_delta`), sloučené a jen když se něco viditelně změnilo
+- `scripts/golden-logs.js`: referenční záznamy všech zpráv serveru pro každého hráče (AI na všech obtížnostech, PvP 2.0 i 1.x, vzdání, odpojení, návrat, remíza, tajné karty, každý typ události) ve tvaru golden logů klienta
+- Testy: cílení v náhodných hrách (každý možný cíl i útok proti enginu), skládání stavu z událostí i s cíli, nepřátelská jména a chat, interní texty chyb, životní cyklus hry v okrajových situacích
+
+### Změněno
+- Léčení už jednotce nesníží zdraví, které jí bonus „+X Health“ (Taunt Collector, Zoxus…) zvedl nad maximum. Dřív ho léčení bez jakékoli události srazilo na maximum — **změna chování**
+- Jednotka s textem „Cannot attack“ (Ancient Guardian) neútočí nikdy, i když se vrátí z Phantom Mirage; pravidlo hlídá engine podle schopnosti karty, ne podle jména
+- Holy Strike dává 3 poškození. Soothing Return vrací jednotku do ruky jejího původního majitele jako čistou kartu; do plné ruky ji zničí
+- `startAIGame` během hledání soupeře se odmítne (`already_searching`), dřív hledání zrušil
+- Odmítnutí hry nese pevnou anglickou větu podle kódu; text chyby serveru (názvy funkcí, tabulek…) se ke klientovi nikdy nedostane
+- Odmítnuté tahy: každá žádost dostane právě jednu odpověď (žádná se nezahazuje) a čekající notifikace se nepřepíše; počet žádostí omezuje `meta/guards.js`
+- Logy serveru už neobsahují ID hráčů
+- `docs/PROTOCOL.md`: cílení podle implementace, combat log, hráči online, odmítnutí hry, odpovědi, návrat po konci hry, nápovědy útoku
+
+### Opraveno
+- Hra proti AI pro spojení, které se během zakládání odpojilo (nebo ho nahradila druhá karta prohlížeče), už nevznikne; dřív zůstala viset, nikdy se nezapsala a účet nemohl hrát další hru až do restartu serveru
+- Hráč, který se odpojí během zakládání hry mezi hráči, dostane obvyklých 30 s na návrat (dřív hra nikdy neskončila)
+- Konec hry: zápis výsledku a odebrání hry začnou před odesláním konečného stavu, takže chyba při odesílání jednomu hráči je nepřeskočí; chyba v obsluze zprávy skončí v logu místo pádu procesu
+- Jména hráčů a karet v combat logu jsou escapovaná přímo v šablonách: jméno už nemůže ani zavřít či otevřít povolený `<span>`
+- Účet s hrou v okně pro návrat (30 s) nezačne jinou hru; do dvojice se nevezme účet, který už hraje
+- Návrat do hry krátce po jejím konci (5 s) dostane konečný stav a odměnu (dřív `reconnectFailed` a klient 1.x zůstal na „Connection lost“)
+- Limit emocí se při návratu do hry nenuluje
+- Převzetí relace (druhá karta) už ostatním hráčům na okamžik neukáže hráče jako offline
+- Když dvojici nejde založit kvůli jednomu hráči, druhý hledá dál
+
 ## [2026-12-19] Odpovědi na tahy, konec hry a napojení na databázi 2.0
 ### Přidáno
-- Klient 2.0 se ohlásí `protocolVersion: 2`; klient 1.x dostává dál přesně stejné zprávy jako dřív
+- Klient 2.0 se ohlásí `protocolVersion: 2`; klient 1.x dostává dál stejnou sadu zpráv (s doplněnými poli, escapovaným combat logem, remízou s `winner: null` a odmítnutími jako notifikace ve stavu hry, viz `docs/PROTOCOL.md` §1.1)
 - Každý tah klienta 2.0 (zahrání, útok, schopnost, konec tahu, vzdání, emoce) může nést `requestId` a server na něj vždy odpoví (`replies`, `replyTo`): přijato, nebo odmítnuto s kódem (`NOT_ENOUGH_MANA`, `TAUNT_BLOCKS` …) a anglickým textem
 - Notifikace pro klienta 2.0 je objekt `{ id, code, text }` a přijde právě jednou
 - Skutečná remíza: když padnou oba hrdinové najednou, `winner` je `null`, `isDraw: true` a hra se zapíše jako remíza (dřív jako výhra prvního hráče)
@@ -27,7 +60,8 @@
 - Všechny odpovědi na odmítnuté tahy jsou omezené na jednu za 250 ms, i ty, které klient 1.x dostával jako `error` (předchozí záznam to tvrdil, ale `error` omezené nebyly). Odpověď odložená omezením už po konci hry nepošle starý stav a nesmaže combat log
 - `destinationIndex` větší než stůl znamená pravý okraj (jako dřív) a u kouzel se ignoruje
 - Socket navázaný na běžící hru proti AI se už nemůže připojit do jiné hry téhož účtu
-- Notifikace se posílá jen jednou (dřív mohla přijít se dvěma stavy)
+- Notifikace se posílá nejvýš jednou (dřív mohla přijít se dvěma stavy)
+- Po návratu do hry se zruší časovač odpojení starého spojení
 
 ### Změněno
 - Konec hry: nejdřív konečný stav oběma hráčům, potom zápis výsledku a `rewardEarned`
