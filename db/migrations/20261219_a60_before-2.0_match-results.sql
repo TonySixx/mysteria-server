@@ -380,6 +380,10 @@ $fn$;
 --
 -- Errors: invalid_argument, self_match, unknown_player. These are final: the game
 -- server must not retry them (retry only transport errors: network, timeout, 5xx).
+-- Capability probe (contract with meta/capabilities.js): a call with an invalid
+-- mode (the server uses p_game_id = '', p_mode = 'capability-probe') raises
+-- invalid_argument BEFORE touching any table - no read, no lock, no write - so the
+-- answer is the same whatever the players, the data or concurrent locks.
 -- A player without a wallet gets one; gold, rank and counters are capped at the
 -- integer limit, so one player's data can never lose the match for both.
 CREATE OR REPLACE FUNCTION public.record_match_result(
@@ -392,9 +396,9 @@ SECURITY DEFINER
 SET search_path = ''
 AS $fn$
 DECLARE
-    v_rewards  jsonb := public._rule('match_rewards');
-    v_rank     jsonb := public._rule('rank');
-    v_abuse    jsonb := public._rule('anti_abuse');
+    v_rewards  jsonb;                        -- (read after validation: see the probe note above)
+    v_rank     jsonb;
+    v_abuse    jsonb;
     v_is_ai    boolean := p_mode = 'ai';
     v_window   interval;
     v_block    text;                         -- the game's exclusion, decided once
@@ -432,6 +436,9 @@ BEGIN
     IF NOT v_is_ai AND p_player1 = p_player2 THEN
         RAISE EXCEPTION 'self_match' USING ERRCODE = 'P0001';
     END IF;
+    v_rewards := public._rule('match_rewards');
+    v_rank    := public._rule('rank');
+    v_abuse   := public._rule('anti_abuse');
     IF NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = p_player1)
        OR (p_player2 IS NOT NULL AND NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = p_player2)) THEN
         RAISE EXCEPTION 'unknown_player' USING ERRCODE = 'P0001';

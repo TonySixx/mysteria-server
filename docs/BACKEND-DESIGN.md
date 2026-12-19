@@ -77,9 +77,24 @@ with an error, **nothing** was changed.
 * **"canceling statement due to lock timeout"** (any file): a game session was using a table at that
   moment. Nothing changed. Run the same file again a minute later. (Each file waits at most 5 s for a
   table and runs at most 60 s.)
+* **Capability probe** (contract with the game server, `meta/capabilities.js`): the 2.0 server detects a
+  2.0 database by calling `record_match_result` with `p_game_id = ''` and `p_mode = 'capability-probe'`;
+  the function answers `invalid_argument` before it reads or locks any table and writes nothing — also
+  while b20 or a game session holds the tables (tested in stage 3, 5 and 7 of the harness). Any change to
+  the validation order of `record_match_result` must keep this.
 * **b20 stops with "b20 NOT applied (nothing was changed): …"**: its own checks failed before COMMIT;
   the message lists them. Nothing changed; send the message to the developers.
 * Any other error: nothing changed; send the message to the developers.
+
+**Between phase A (a10…a70) and phase B (b10, b20, b30) the old 1.x holes stay open** — known and
+accepted by the owner, the lock-down ships with the 2.0 release: a signed-in player can still write
+their own `profiles` row directly (e.g. `rank = 999999` → leaderboard position 1, any username
+including markup), `player_currency`, `player_cards`, decks and challenge rows, exactly as with 1.x
+today. The phase-0 hotfix (account deletion, other players' gold and heroes) stays in force. The new
+2.0 paths that could turn such writes into something new (store, card-back purchase/equip, challenge
+claims) stay closed until b20. After b20 every such direct write answers "permission denied"
+(tested: `55_review_attacks_after_release.sql`). Apply b10 + b20 together with the 2.0 deploy, not
+later.
 
 | Step | File | After it, check |
 |---|---|---|
@@ -106,8 +121,8 @@ What each file contains:
 | a20 | card-id drift guard (15 ids must have the expected names, no legendary); `starter_deck_cards()`; `deck_problem(deck)`; `give_starter_deck`; `ensure_active_deck`; trigger `create_starter_deck_trigger`; `starter_decks_created` (every deck the database created, for the rollback); backfill |
 | a30 | `card_backs` (+ seed of 9, `CHECK card_backs_unlock_rule_shape` via `_card_back_rule_ok`), `player_card_backs`, `profiles.card_back_id`, `player_progress` (+ rows for existing players); `_card_back_json`, `_effective_card_back_id` (equipped if owned or default, else the default), `_grant_card_back`, `_evaluate_card_back_unlocks`, `_roll_pack_card_back`; RPC `get_my_card_backs`; `buy_card_back`, `equip_card_back` (EXECUTE granted by b20) |
 | a40 | `legal_documents` (terms 1.0, privacy 1.0 current), `legal_acceptances`; `handle_new_user` + trigger `on_auth_user_created` on `auth.users` (created only if missing; skipped with a WARNING if not permitted); `_create_profile`, `_record_acceptance`, `_legal_status`, `_account_json`; RPCs `ensure_my_profile`, `accept_terms`, `check_username`, `set_username` |
-| a50 | RPCs `get_my_challenges`, `accept_challenge`, `save_deck`, `delete_deck`, `set_active_deck`, `set_hero`; `buy_pack`, `claim_challenge` (EXECUTE granted by b20); `_reset_expired_challenges` |
-| a60 | `game_rules` (`CHECK game_rules_value_shape` via `_game_rule_ok`), `match_results`; `game_history.winner_id` nullable + `game_id`, `end_reason`, `turns`, `excluded_reason`; `_rule`, `_add_capped`, `_reset_win_streak`, `_apply_challenge_progress`; service functions `record_match_result`, `get_match_loadout`, `admin_adjust_gold`, `grant_card_back` |
+| a50 | `card_packs.card_count`, `card_packs.guaranteed_rarity` (+ CHECKs incl. `rarity_distribution` via `_pack_distribution_ok`), `_pack_cards`; RPCs `get_my_challenges`, `accept_challenge`, `save_deck`, `delete_deck`, `set_active_deck`, `set_hero`; `buy_pack`, `claim_challenge` (EXECUTE granted by b20); `_reset_expired_challenges` |
+| a60 | `game_rules` (`CHECK game_rules_value_shape` via `_game_rule_ok`), `match_results` (+ hero per player); `game_history.winner_id` nullable + `game_id`, `end_reason`, `turns`, `excluded_reason`; `_rule`, `_add_capped`, `_reset_win_streak`, `_apply_challenge_progress`; service functions `record_match_result`, `get_match_loadout`, `admin_adjust_gold`, `grant_card_back`; client RPC `get_my_match_history` |
 | b10 | renames rule-breaking and case-duplicate usernames (oldest keeps the name; logged as `policy_cleanup`), `CHECK (username_problem(username) IS NULL)`, unique index on `lower(username)`, drops duplicate `unique_username` / `idx_profiles_username` |
 | b20 | drops every policy on the 11 1.x tables (and any non-SELECT policy anywhere) and creates read-only ones; from the catalogue: every table/view/column loses client writes, SELECT only where listed; every function loses EXECUTE for PUBLIC, anon/authenticated keep it only on the client lists (or `[client:…]` marker, §6); drops the broken overload `purchase_card_pack(uuid, integer)`; grants `buy_pack`, `claim_challenge`, `buy_card_back`, `equip_card_back`; resets equipped backs the player does not own; closes postgres' default privileges; ledger reconcile; asserts the result before COMMIT |
 
@@ -131,7 +146,7 @@ default privileges would otherwise give anon full rights); every new function re
 | `legal_documents` | `(document, version)` | `published_at`, `is_current` (one current per document) | SQL editor | everyone |
 | `legal_acceptances` | `id` identity | `user_id` → profiles CASCADE, `terms_version`, `privacy_version`, `age_confirmed` (must be true), `source` (`registration`, `login_prompt`), `accepted_at` (server time) | functions only (append-only) | own rows |
 | `game_rules` | `key` | `value jsonb`, `description` | SQL editor | everyone |
-| `match_results` | `game_id text` | `mode` (`pvp`,`ai`), `player1_id`, `player2_id` (NULL for AI) → profiles CASCADE, `ai_difficulty`, `outcome` (`player1`,`player2`,`draw`), `end_reason` (`heroDefeated`,`surrender`,`disconnect`), `turns`, `duration_seconds`, `player1_counted`, `player2_counted` (stats/rank changed), `player1_rewarded`, `player2_rewarded` (gold/progress given), `reward_block_reason` (`short_game`, `same_opponent_cap`, `ai_daily_cap`), `summary jsonb`, `created_at`; checks: PvP needs two different players, AI needs a difficulty, a draw only by `heroDefeated` | `record_match_result` | none |
+| `match_results` | `game_id text` | `mode` (`pvp`,`ai`), `player1_id`, `player2_id` (NULL for AI) → profiles CASCADE, `ai_difficulty`, `outcome` (`player1`,`player2`,`draw`), `end_reason` (`heroDefeated`,`surrender`,`disconnect`), `turns`, `duration_seconds`, `player1_counted`, `player2_counted` (stats/rank changed), `player1_rewarded`, `player2_rewarded` (gold/progress given), `reward_block_reason` (`short_game`, `same_opponent_cap`, `ai_daily_cap`), `player1_hero_id`, `player2_hero_id` (hero when the result was recorded; match history), `summary jsonb`, `created_at`; checks: PvP needs two different players, AI needs a difficulty, a draw only by `heroDefeated` | `record_match_result` | none |
 | `starter_decks_created` | `deck_id` → decks CASCADE | `player_id` → profiles CASCADE, `created_at` | `give_starter_deck` | none |
 
 ### 3.2 Changed tables
@@ -240,12 +255,12 @@ counts only if owned (`_effective_card_back_id`; b20 resets the rest).
 | `cards`, `card_packs`, `challenges`, `heroes`, `card_backs`, `game_rules`, `legal_documents` | SELECT | SELECT | SQL editor only |
 | `leaderboard` (view, a70) | SELECT | SELECT | – (`security_invoker`: reads `profiles` with the reader's rights, so it never shows more than `profiles`) |
 | `player_card_backs`, `player_progress`, `gold_transactions`, `legal_acceptances` | – | SELECT own | functions |
-| `match_results`, `username_changes`, `starter_decks_created` | – | – | functions |
+| `match_results`, `username_changes`, `starter_decks_created` | – | – (own games through `get_my_match_history`) | functions |
 
 * Policies are SELECT-only, `TO anon, authenticated` or `TO authenticated`, written with
   `(SELECT auth.uid())` (evaluated once per query).
 * Table grants: SELECT only; no column-level grant; no sequence usable; anon EXECUTE only on
-  `check_username`, `username_problem`; authenticated EXECUTE exactly on the 16 client functions of
+  `check_username`, `username_problem`; authenticated EXECUTE exactly on the 17 client functions of
   section 7.2. b20 applies this from the catalogue (every table, view, column, sequence and function in
   `public`, whichever migration created it) and checks it before COMMIT; every client-readable view must
   be `security_invoker`.
@@ -284,7 +299,7 @@ All functions raise `RAISE EXCEPTION '<code>'`. Through PostgREST/supabase-js th
 |---|---|
 | `not_signed_in` | every client RPC without a session (`auth.uid()` NULL) |
 | `profile_missing` | `accept_terms`, `set_hero`, `set_username` → call `ensure_my_profile` first |
-| `unknown_pack`, `not_enough_gold` | `buy_pack`; `not_enough_gold` also `buy_card_back` |
+| `unknown_pack`, `not_enough_gold`, `pack_unavailable` | `buy_pack`; `not_enough_gold` also `buy_card_back` |
 | `unknown_challenge`, `already_accepted`, `not_claimable` | `accept_challenge`, `claim_challenge` |
 | `deck_name_invalid`, `invalid_cards`, `unknown_card`, `too_many_copies`, `legendary_limit`, `deck_size`, `card_not_owned`, `deck_limit`, `deck_not_found` | `save_deck`; `set_active_deck` (`deck_not_found` + the deck_problem codes); `delete_deck` (`deck_not_found`). `invalid_cards`: not an array, more than 100 entries, an entry without a numeric `cardId`/`quantity`, a non-whole number (`2.0` is fine, `1.5` / `"2"` are not), a quantity above 1000 |
 | `gold_limit` | (service functions only) a credit that would take a balance past 2,147,483,647; `record_match_result` caps the reward instead of raising |
@@ -313,6 +328,32 @@ All functions raise `RAISE EXCEPTION '<code>'`. Through PostgREST/supabase-js th
 | `buy_card_back({ p_card_back_id })` — **from b20** | `{ cardBack, goldBalance }` | |
 | `equip_card_back({ p_card_back_id })` — **from b20** | `{ equippedId }` | |
 | `username_problem({ p_username })` (also anon) | `null` or code | Pure rule check (no uniqueness). |
+| `get_my_match_history({ p_page?: 1, p_size?: 20 })` | see below | The caller's own recorded games (PvP and AI), newest first; `p_size` capped at 50. Open from a60 (read-only). |
+
+`get_my_match_history` returns:
+
+```jsonc
+{ "page": 1, "size": 20, "total": 137,
+  "games": [ {
+    "gameId": "…", "playedAt": "2026-12-19T18:02:11.5+00:00",   // when the result was recorded
+    "mode": "pvp",                    // 'pvp' | 'ai'
+    "aiDifficulty": null,             // AI games: 'easy' | 'medium' | 'hard'
+    "opponentId": "…", "opponentUsername": "Trinity", "opponentHeroId": 1,   // all null in AI games
+    "heroId": 6,                      // own hero (heroes as when the result was recorded)
+    "result": "win",                  // from the caller's side: 'win' | 'loss' | 'draw'
+    "endReason": "surrender",         // 'heroDefeated' | 'surrender' | 'disconnect' (a draw: result 'draw', endReason 'heroDefeated')
+    "turns": 3, "durationSeconds": 300,
+    "rankBefore": 1025, "rankAfter": 1025, "rankDelta": 0, "gold": 0,
+    "countsForStats": false, "countsForRewards": false,
+    "rewardBlockedReason": "opponent_left_early",   // this player, as in §9.3
+    "excludedReason": "short_game",                 // the game: null | 'short_game' | 'same_opponent_cap' | 'ai_daily_cap'
+    "unlockedCardBacks": [ { "id": 9, "slug": "crown-of-the-sanctum", "name": "Crown of the Sanctum", "rarity": "legendary" } ]
+  } ] }
+```
+
+Of the opponent only the public username and hero are returned (never their gold, rank change or
+summary). Games recorded by the 1.x server (only in `game_history`) are not included; the visible PvP
+history of 1.x stays readable directly (§7.3).
 
 `<legal>` = `{ accepted, termsVersion, privacyVersion, acceptedAt, currentTermsVersion,
 currentPrivacyVersion, needsAcceptance }`. Only a new Terms version forces re-acceptance; a Privacy
@@ -321,10 +362,24 @@ Policy change is a notice (`privacy_version_seen` in metadata, as `registration-
 ### 7.3 Direct reads that stay
 
 `cards`, `card_packs`, `challenges`, `heroes`, `card_backs`, `game_rules`, `legal_documents` (all);
+the `leaderboard` view (a70);
 `profiles` (leaderboard / public profile: `username, rank, wins, losses, draws, total_games, hero_id,
 card_back_id`); own `player_currency`, `player_cards` (with `card:cards(*)`), `decks` + `deck_cards`,
 `player_challenges`, `game_history` (with the two profile joins as today; `winner_id NULL` = draw; use
 `end_reason`, `turns`), `player_card_backs`, `player_progress`, `gold_transactions`, `legal_acceptances`.
+
+**Store: pack contents and odds** come from `card_packs` (a50), never from client constants:
+
+| Column | Meaning |
+|---|---|
+| `price` | gold per pack |
+| `card_count` | cards per pack (1–10; today 3) |
+| `guaranteed_rarity` | rarity of the first card (`common`…`legendary`), `null` = no guaranteed card (today Basic → `rare`, Premium → `epic`) |
+| `rarity_distribution` | `{ rarity: weight }` for the other `card_count − 1` cards (all `card_count` if no guarantee); odds of a rarity per card = weight / sum of weights (Basic `{"common":60,"uncommon":25,"rare":7,"epic":5,"legendary":3}`) |
+
+`buy_pack` draws exactly by these columns (same draws as the 1.x `generate_pack_cards` with today's
+values); a pack whose rarity has no card answers `pack_unavailable` and charges nothing. The database
+refuses malformed values (CHECK constraints).
 
 ### 7.4 Mapping of the client's TRANSITIONAL calls (`mysteria-game/src/data/supabase/services.ts`)
 
@@ -373,6 +428,13 @@ card_back_id`); own `player_currency`, `player_cards` (with `card:cards(*)`), `d
   (CHECK + unique index).
   The HTML-in-username XSS vector disappears with b10 (no `<`, `>`, `&`, quotes possible); the server must
   still escape (section 11).
+  **Markup in usernames, step by step** (security review 2026-12-19): from a10 every name set through a
+  2.0 function (sign-up trigger, `ensure_my_profile`, `set_username`) passes `username_problem` —
+  only ASCII letters, digits, `_`, `-`, 3–20 characters, so no markup, no control characters, no
+  spaces. Until b10/b20 the 1.x direct `UPDATE profiles SET username` still accepts anything (known,
+  accepted: closed with the release); b10 renames the existing violators (logged in `username_changes`)
+  and adds `CHECK profiles_username_rules`, after which no write path — functions, SQL editor, service
+  role — can store such a name; b20 removes the direct write itself. No extra migration step needed.
 
 ---
 
@@ -409,7 +471,9 @@ Arguments: `p_game_id text` (server game id, ≤100 chars), `p_mode 'pvp'|'ai'`,
 / the human in AI games), `p_player2 uuid|null`, `p_outcome 'player1'|'player2'|'draw'` (AI won =
 `player2`), `p_end_reason 'heroDefeated'|'surrender'|'disconnect'`, `p_turns int` (= `game.turnNumber`),
 `p_duration_seconds int`, `p_ai_difficulty 'easy'|'medium'|'hard'|null`, `p_player1_deck jsonb`,
-`p_player2_deck jsonb` (as today's `originalDeck`, stored in `game_history`).
+`p_player2_deck jsonb` (as today's `originalDeck`, stored in `game_history`; `null` allowed, e.g. the AI
+side). The engine's result object also carries `aiReward`, `startedAt`, `endedAt`; the recorder does not
+pass them (the database decides rewards and stamps the time).
 
 Returns (and stores in `match_results.summary`):
 
@@ -476,6 +540,16 @@ nothing (tested).
 
 ## 10. PROTOCOL.md amendment (proposed text for its owner)
 
+Status 2026-12-19: the engine owner has written protocol v2 into `docs/PROTOCOL.md` with these
+decisions, which this design accepts: a draw is `winner: null` + `isDraw: true` (state and `gameOver`
+event; `gameOverReason: 'draw'`); `cardBack` on the wire is the **slug string** of the equipped back;
+if both players are gone, the one whose 30 s reconnect window ran out first loses (recorded with
+`endReason: 'disconnect'` like a single disconnect — `record_match_result` needs nothing special; a
+game left this way before turn 4 is a short game: the loser takes the loss, the other side gets
+nothing). What PROTOCOL.md still has to take over from this section: the reward rules of §7 below
+(its §7.1 and §6.1 step 5 still say a short game "changes statistics and rank" for both) and the
+per-side `rewardBlockedReason` codes in its §3.3.
+
 **§1.1** — replace the handshake paragraph:
 > `io(SERVER_URL, { auth: { token: '<supabase access token>' } })`. The server verifies the token
 > (signature, issuer, audience `authenticated`, expiry) and takes the user id from `sub`. `userId` and
@@ -503,22 +577,22 @@ earned, so the client can explain why):
 (`challengeName`/`reward`/`currentProgress`/`targetProgress` keep their 1.x names.) The legacy
 `gameOver { winner, reason: 'opponent_disconnected' }` message: `winner` stays the connected seat.
 
-**§4** — in `gameState`:
-* `"winner": 0 | 1 | null` — `null` while running **and for a draw**; new `"draw": false | true`.
-* `player.cardBack` and `opponent.cardBack`: `{ "id": 2, "slug": "moonstone-ward", "name": "Moonstone Ward",
-  "rarity": "common" }` — the equipped back of each side (AI: `sanctum-seal`). Set at game start, never
-  changes during the game.
+**§4** — in `gameState` (as delivered by the engine):
+* `"winner"` — `null` while running **and for a draw**; `"isDraw": false | true`.
+* `player.cardBack` and `opponent.cardBack`: the slug of the equipped back of each side, e.g.
+  `"moonstone-ward"` (AI: `"sanctum-seal"`). Set at game start, never changes during the game. The
+  client looks up name/rarity in `card_backs` by slug.
 * `player.username` / `opponent.username`: from the database (never from the handshake).
 
 **§6.1** — replace "In PvP a disconnect end records no stats" with:
 > In PvP the game is recorded as a loss for the player who did not return (rank −25, `losses + 1`) and a
-> normal win for the other player. If both players are gone when the timer ends, nothing is recorded.
-> Ended before turn 4, it is a short game (§7): a loss without rewards for the leaver, nothing for the
-> other player.
+> normal win for the other player. If both players are gone, the one whose 30 s ran out first loses;
+> disconnecting never avoids a loss. Ended before turn 4, it is a short game (§7): a loss without
+> rewards for the leaver, nothing for the other player.
 
 **§7** — reason table, `heroDefeated`: "If both heroes reached 0 together the game is a **draw**:
-`winner: null`, `draw: true` in the event and the state; recorded as a draw for both (no rank change, draw
-reward)." Add after the table:
+`winner: null`, `isDraw: true` in the event and the state; recorded as a draw for both (no rank change,
+draw reward)." Replace the reward sentence of §7.1 with:
 > **Games that do not count.** A game ended by `surrender` or `disconnect` while `turnNumber < 4` is a
 > short game: the player who left gets a normal loss (rank −25, `losses + 1`, win streak broken) but no
 > gold or progress (`rewardBlockedReason: 'left_early'`); the other player gets nothing — no rank, no
@@ -542,12 +616,12 @@ reward)." Add after the table:
 | `GameManager.handlePlayerJoin` | Queue keyed by `userId`; a second socket of the same user replaces the queued one; never pair a user with themself. |
 | `GameManager.createGame` / `createAIGame` | `await` (fixes `PARITY.md` B2); build players from the loadout: `username`, `hero` (`ability_cost` from DB), `cardBack`, deck cards (expand `quantity`), keep the loadout on `game.players[i]`. |
 | `GameManager.loadPlayerDeck`, `createDefaultDeck`, `initializeDecks`, `loadHeroData` | Delete; replaced by `get_match_loadout` (starter fallback included). |
-| `GameManager.finishGame` | Both heroes dead → `winner = null`, `draw = true` (no seat-0 rule). |
-| `GameManager.handleDisconnect` / `handleGameTimeout` | Timeout with one player connected → `handleGameEnd` with the connected seat as winner, reason `disconnect`, and **record it** (drop the `endedByDisconnect` early return). Both disconnected → clean up, no record. |
+| `GameManager.finishGame` | Both heroes dead → `winner = null`, `isDraw = true` (no seat-0 rule). (Delivered by the engine.) |
+| `GameManager.handleDisconnect` / `handleGameTimeout` | Timeout → `handleGameEnd` with the other seat as winner, reason `disconnect`, and **record it** (drop the `endedByDisconnect` early return). Both disconnected → the player whose 30 s ran out first loses (engine decision; recorded the same way). |
 | `GameManager.handleGameEnd` | One call `record_match_result(gameId, mode, seat0UserId, seat1UserId|null, outcome, endReason, game.turnNumber, durationSeconds, difficulty, deck0, deck1)`; retry with the same id **only on transport errors** (network, timeout, 5xx); a function error (`P0001`, `22003`, …) is final: log it and drop the result; emit `rewardEarned` per human player from `summary.player1/2` (§10). Keep `resultRecorded` guard. (Implemented by the meta engineer in `meta/recorder.js`.) |
 | `GameManager.processRewardsAndChallenges`, `handleAIGameEnd`, `handlePvPGameEnd`, `updatePlayerStats`, `calculateNewRank` | Delete (logic moved to `record_match_result`; removes the read-modify-write gold and stats races). |
 | `GameManager.handlePlayerConnect` / online list | Usernames from `profiles` (DB), never from the handshake. |
-| `game/playerView.js` | Add `cardBack` per side, `draw`, `winner: null` on draw. |
+| `game/playerView.js` | Add `cardBack` (slug) per side, `isDraw`, `winner: null` on draw. (Delivered by the engine.) |
 | Combat log (`combatLogMessages`) | Escape usernames (`&<>"'`) before building HTML (XSS; owner: ships with 2.0). |
 | `game/ai/difficulties.js` | `reward` becomes informational; `game_rules.match_rewards` is authoritative. |
 | `generateGameId` | Must stay unique per game (it is the idempotency key). |
@@ -655,9 +729,14 @@ and unmarked functions closed, `[client:…]` function kept). The game server �
 of the meta engineer is `test/meta/integration/run.sh` (`IT_EXCLUDED_RULES=enforce` checks the
 excluded-game rules through PostgREST).
 
-Result on 2026-12-19: **227 checks, 0 failed** (25 legacy + 1.x before, 22 1.x after a-files, 120 2.0
-backend, 6 concurrency, 54 after release). Highlights: 10 parallel `buy_pack` with gold for 3 → exactly 3
-succeed, balance 0, ledger = balance; 5 parallel claims → paid once; 5 parallel identical results → one
-recording; 6 parallel results of one pair → consistent stats, cap respected (this test found and fixed a
-`FOR UPDATE` deadlock); 5 parallel back purchases → charged once; account deletion leaves no row in any
+Result on 2026-12-19: **340 checks, 0 failed** (25 legacy + 1.x before, 22 1.x after a-files, 193 2.0
+backend, 9 concurrency before b20, 65 after release, 17 review attacks + concurrency as real players, 9
+b20 re-run guards). Highlights: 10 parallel `buy_pack` with gold for 3 → exactly 3 succeed, balance 0,
+ledger = balance; 5 parallel claims → paid once; 5 parallel identical results → one recording; 6
+parallel results of one pair → consistent stats, cap respected; back purchase racing pack purchases for
+the same gold and a claim racing a match result → never more spent than owned, paid once; 25 parallel
+`save_deck` → never more than 20 decks, one active; `buy_pack` draws identical to the 1.x
+`generate_pack_cards` for the same seed (250 seeds × 2 packs) and 4000 packs within 3 points of the
+configured odds; the capability probe answers `invalid_argument` at once even while the tables are
+locked; b30 reports 25 changed fields, then 0 on the re-run; account deletion leaves no row in any
 public table.

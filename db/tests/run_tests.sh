@@ -88,7 +88,14 @@ su_sql() {
   docker exec "$C" psql -U supabase_admin -d postgres -v ON_ERROR_STOP=1 -q -X -At -c "$1"
 }
 editor_apply() {  # like the Supabase SQL editor: whole file as ONE query string, as role postgres
-  docker exec "$C" sh -c "psql -U postgres -d postgres -v ON_ERROR_STOP=1 -X -P pager=off -c \"\$(cat '$1')\"" 2>&1
+  local out rc try
+  for try in 1 2 3; do   # a docker transport hiccup ("unable to upgrade to tcp") is retried; SQL errors are not
+    out="$(docker exec "$C" sh -c "psql -U postgres -d postgres -v ON_ERROR_STOP=1 -X -P pager=off -c \"\$(cat '$1')\"" 2>&1)" && rc=0 || rc=$?
+    if [ "$rc" = 0 ] || echo "$out" | grep -q "ERROR:"; then break; fi   # SQL errors always say ERROR:
+    sleep 3
+  done
+  echo "$out"
+  return "$rc"
 }
 apply_all() {  # apply_all <pass label> <files...>: stop on an error or on a verification row with ok = f
   local label="$1"; shift
@@ -153,15 +160,27 @@ UNCHANGED="has_table_privilege('anon', 'public.zz_no_rls', 'SELECT')
            and has_column_privilege('authenticated', 'public.profiles', 'username', 'UPDATE')
            and has_function_privilege('anon', 'public.zz_unmarked_rpc()', 'EXECUTE')"
 
-# (a) a game session holds a table: b20 gives up after 5 s, nothing changed
-docker exec "$C" psql -U supabase_admin -d postgres -X -q -c "begin" \
-  -c "lock table public.player_currency in access exclusive mode" -c "select pg_sleep(9)" -c "commit" >/dev/null 2>&1 &
+# (a) a session holds the tables: the server's capability probe still answers at once;
+#     b20 gives up after 5 s and nothing changed
+docker exec -e PGAPPNAME=b20-lock-holder "$C" psql -U supabase_admin -d postgres -X -q -c "begin" \
+  -c "lock table public.player_currency, public.profiles, public.match_results, public.game_rules in access exclusive mode" \
+  -c "select pg_sleep(60)" -c "commit" >/dev/null 2>&1 &
 HOLDER=$!
-sleep 1
+for _ in $(seq 1 60); do   # wait until the lock is really held
+  [ "$(su_sql "select count(*) from pg_locks l join pg_stat_activity a on a.pid = l.pid
+                where a.application_name = 'b20-lock-holder' and l.relation = 'public.player_currency'::regclass
+                  and l.mode = 'AccessExclusiveLock' and l.granted")" = 1 ] && break
+  sleep 1
+done
+probe="$(docker exec "$C" psql -U supabase_admin -d postgres -X -q -At -c "set lock_timeout = '1s'" -c "set role service_role" \
+  -c "select public.record_match_result('', 'capability-probe', '00000000-0000-0000-0000-000000000000', null, 'draw', 'capability-probe', 0, 0, null, '[]', '[]')" 2>&1 || true)"
+pr=f; if echo "$probe" | grep -q "ERROR: *invalid_argument"; then pr=t; fi
 out="$(editor_apply "$B20")" && rc=0 || rc=$?
+su_sql "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'b20-lock-holder'" >/dev/null
 wait "$HOLDER" || true
 lt=f; if [ "$rc" != 0 ] && echo "$out" | grep -q "lock timeout"; then lt=t; fi
-check "b20 behind a busy table: stops with a lock timeout" "'$lt'::boolean" "$(echo "$out" | grep ERROR | head -n 2)"
+check "capability probe while profiles, wallets, match_results and game_rules are locked: invalid_argument at once (no lock wait)" "'$pr'::boolean" "$probe"
+check "b20 behind a busy table: stops with a lock timeout" "'$lt'::boolean" "rc=$rc $(echo "$out" | grep ERROR | head -n 2)"
 check "b20 after a lock timeout: nothing changed" "$UNCHANGED" ""
 
 # (b) a check fails before COMMIT (a table without RLS): stops, lists it, nothing changed
@@ -174,7 +193,7 @@ check "b20 with a failing check: nothing changed" "$UNCHANGED" ""
 su_sql "ALTER TABLE public.zz_no_rls ENABLE ROW LEVEL SECURITY" >/dev/null
 out="$(editor_apply "$B20")" && rc=0 || rc=$?
 ok=f; if [ "$rc" = 0 ] && ! echo "$out" | grep -qE '\| f +\|'; then ok=t; fi
-check "b20 after the fix: applied, every verification row ok" "'$ok'::boolean" "$(echo "$out" | grep -E 'ERROR|\| f +\|' | head -n 3)"
+check "b20 after the fix: applied, every verification row ok" "'$ok'::boolean" "rc=$rc $(echo "$out" | grep -E 'ERROR|\| f +\|' | head -n 3) $(echo "$out" | tail -n 2)"
 check "b20: column-level UPDATE grant removed, unlisted table closed for anon" \
       "not has_column_privilege('authenticated', 'public.profiles', 'username', 'UPDATE')
        and not has_table_privilege('anon', 'public.zz_no_rls', 'SELECT')" ""
