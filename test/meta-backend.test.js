@@ -158,7 +158,8 @@ test('detekce schopností: každá funkce/tabulka zvlášť; živá DB bez migra
 
     const partial = await backend({ ...v2Handlers(), rpc: { get_match_loadout: v2Handlers().rpc.get_match_loadout } });
     assert.equal(partial.caps.state('matchLoadout'), 'available');
-    assert.equal(partial.caps.state('recordMatchResult'), 'missing');
+    // a database with some 2.0 objects is not 1.x: "not found" is unknown, never LEGACY (re-check NEW-L1)
+    assert.equal(partial.caps.state('recordMatchResult'), 'unknown');
 
     const denied = await backend({ rpc: { record_match_result: async () => pgError('42501', 'permission denied for function', 401) } });
     assert.equal(denied.caps.state('recordMatchResult'), 'denied');

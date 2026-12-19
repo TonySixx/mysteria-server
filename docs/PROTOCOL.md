@@ -38,7 +38,10 @@ io(SERVER_URL, { auth: { token: '<supabase access token>', clientVersion: '2.0.0
 
 The server verifies the token and takes the user id from it; `userId` and
 `username` in the handshake are ignored. A refused handshake is a
-`connect_error`. Token refresh, session takeover (`session:replaced`) and the
+`connect_error` with `err.data = { code, message }` (codes in the server
+README); `RATE_LIMITED` and `SERVER_BUSY` mean "try again later" — while the
+server is flooded (`SERVER_BUSY`) only a player returning to a running game is
+let in. Token refresh, session takeover (`session:replaced`) and the
 per-event rate limits are part of the meta layer (`meta/socketAuth.js`,
 `meta/guards.js`, `docs/BACKEND-DESIGN.md`). Display names in game messages
 (`username`, chat `sender`, hero names) are the usernames stored in the
