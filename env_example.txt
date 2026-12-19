@@ -1,7 +1,36 @@
-NODE_ENV=development
-PORT=3001
-SUPABASE_URL=https://xxxxx.supabase.co
-SUPABASE_SERVICE_KEY=xxx
-SUPABASE_JWT_SECRET=xxx
+# Mysteria game server — environment variables (README.md, section "Konfigurace").
+# Never commit real values. On Render set them in the service's Environment tab.
 
-CORS_ORIGIN=http://localhost:3000,https://mysteria.vercel.app
+NODE_ENV=development
+# Port of the HTTP/Socket.IO server (Render sets it itself). Never 3000 locally.
+PORT=3001
+
+# --- Supabase (required) ---
+# Project URL, https://<project>.supabase.co
+SUPABASE_URL=
+# service_role key (server only; bypasses RLS)
+SUPABASE_SERVICE_KEY=
+# Verification of player access tokens: at least one of the two.
+#   Legacy JWT secret (Project Settings -> API -> JWT secret), at least 32 characters
+SUPABASE_JWT_SECRET=
+#   and/or the project's signing keys: https://<project>.supabase.co/auth/v1/.well-known/jwks.json
+SUPABASE_JWKS_URL=
+# Optional: expected token issuer; default <SUPABASE_URL>/auth/v1
+SUPABASE_JWT_ISSUER=
+
+# --- Clients ---
+# Allowed browser origins, comma separated, exact (scheme://host[:port]), no "*"
+CORS_ORIGIN=http://localhost:5173,https://mysteria.vercel.app
+# Lowest client version allowed to connect (e.g. 2.0.0). Empty = the 1.x client may
+# connect too (until the 2.0 release).
+MIN_CLIENT_VERSION=
+# Terms of Service version a player must have accepted; must equal TERMS_VERSION in
+# the client's src/legal/versions.ts and the current 'terms' row in legal_documents.
+LEGAL_TERMS_VERSION=1.0
+
+# --- Hosting ---
+# Number of proxies in front of the server (Render: 1); 0 = use the socket address
+TRUST_PROXY=0
+# Folder for match results waiting to be recorded (default ./.data). On Render
+# point it to a persistent disk if one is attached.
+MATCH_QUEUE_DIR=
