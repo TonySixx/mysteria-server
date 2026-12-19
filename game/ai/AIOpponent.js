@@ -14,11 +14,11 @@ const { AI } = require('./seats');
 class AIOpponent {
     /**
      * @param {string} difficulty easy | medium | hard
-     * @param {object} supabase klient pro načtení aktuálních karet
+     * @param {() => Promise<object[]>} getCards načte aktuální karty (řádky tabulky cards)
      * @param {(message: string) => void} sendChat doručí zprávu z chatu hráči
      */
-    static async create(difficulty, supabase, sendChat) {
-        return new AIOpponent(resolveDifficulty(difficulty), await loadCatalog(supabase), sendChat);
+    static async create(difficulty, getCards, sendChat) {
+        return new AIOpponent(resolveDifficulty(difficulty), await loadCatalog(getCards), sendChat);
     }
 
     constructor(difficulty, catalog, sendChat) {

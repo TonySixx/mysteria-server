@@ -4,21 +4,39 @@
 // instanceId (náhodné, nic neprozradí) a počet. Události z game.eventLog se
 // sem nepřidávají; ty přidává GameManager, který ví, co už hráč dostal.
 
+const { getPlayError, getHeroAbilityError } = require('./gameLogic');
+const { logForViewer } = require('./logHtml');
+
 // Hráč z pohledu viewer: 'self' / 'opponent'
 const sideOf = (index, viewer) => (index === null || index === undefined ? null : index === viewer ? 'self' : 'opponent');
 
-function notificationFor(game, playerIndex) {
-    if (!game.notification) return null;
-    // Notifikace pro konkrétního hráče, nebo text pro oba
-    if (typeof game.notification === 'object') {
-        return game.notification.forPlayer === playerIndex ? game.notification.message : null;
-    }
-    return game.notification;
+// Rub karet, když hráč žádný nemá nebo ho nelze načíst (a vždy u AI)
+const DEFAULT_CARD_BACK = 'sanctum-seal';
+
+// Jednotky, které nikdy neútočí
+const NEVER_ATTACKS = new Set(['Ancient Guardian']);
+
+// Jednotka na stole s nápovědou k útoku, kterou spočítá server (klient nehádá):
+// cannotAttack  nikdy neútočí;
+// sleeping      je tah majitele a v tomto tahu útočit nemůže, i když ještě neútočila
+//               (Sleeping Giant, převzetí Mind Control…);
+// attackReady   je tah majitele a engine by útok této jednotky teď přijal.
+function unitView(game, unit, owner) {
+    const ownersTurn = !game.gameOver && game.currentPlayer === owner;
+    const cannotAttack = NEVER_ATTACKS.has(unit.name);
+    return {
+        ...unit,
+        cannotAttack,
+        sleeping: ownersTurn && !cannotAttack && Boolean(unit.hasAttacked) && unit.attackedOnTurn !== game.turnNumber,
+        attackReady: ownersTurn && !cannotAttack && !unit.frozen && !unit.hasAttacked
+    };
 }
 
 function createPlayerView(game, playerIndex) {
     const player = game.players[playerIndex];
     const opponent = game.players[1 - playerIndex];
+    const ownTurn = !game.gameOver && game.currentPlayer === playerIndex;
+    const isDraw = Boolean(game.isDraw);
 
     return {
         gameId: game.gameId,
@@ -27,18 +45,24 @@ function createPlayerView(game, playerIndex) {
         // Pořadové číslo tahu (turn se v enginu nikdy nezvyšuje)
         turnNumber: game.turnNumber || 1,
         gameOver: game.gameOver,
-        winner: game.winner,
+        // Remíza nemá vítěze
+        winner: isDraw ? null : game.winner,
+        isDraw,
         gameOverReason: game.gameOver ? game.endReason || null : null,
         surrenderedBy: game.gameOver ? sideOf(game.surrenderedBy, playerIndex) : null,
+        isAIGame: Boolean(game.isAIGame),
+        aiDifficulty: game.isAIGame ? game.aiDifficulty || null : null,
         playerIndex,
         // Stav odpovídá všem událostem až po toto číslo včetně
         eventSeq: game.eventLog ? game.eventLog.head : 0,
         events: [],
         player: {
-            hero: player.hero,
-            hand: player.hand,
-            field: player.field,
+            hero: { ...player.hero, abilityUsable: ownTurn && !getHeroAbilityError(game, playerIndex) },
+            hand: player.hand.map((card, index) => ({ ...card, playable: ownTurn && !getPlayError(game, playerIndex, index) })),
+            field: player.field.map(unit => unitView(game, unit, playerIndex)),
             deck: player.deck.length,
+            fatigueDamage: player.fatigueDamage || 0,
+            cardBack: player.cardBack || DEFAULT_CARD_BACK,
             mana: player.mana,
             maxMana: player.maxMana,
             overloadedMana: player.overloadedMana || 0,
@@ -57,8 +81,10 @@ function createPlayerView(game, playerIndex) {
                 name: 'Hidden Card',
                 manaCost: 0
             })),
-            field: opponent.field,
+            field: opponent.field.map(unit => unitView(game, unit, 1 - playerIndex)),
             deckSize: opponent.deck.length,
+            fatigueDamage: opponent.fatigueDamage || 0,
+            cardBack: opponent.cardBack || DEFAULT_CARD_BACK,
             mana: opponent.mana,
             maxMana: opponent.maxMana,
             overloadedMana: opponent.overloadedMana || 0,
@@ -76,10 +102,11 @@ function createPlayerView(game, playerIndex) {
                 image: secret.isRevealed ? secret.image : 'secretCard'
             }))
         },
-        notification: notificationFor(game, playerIndex),
-        combatLogMessages: game.combatLogMessages || [],
+        // Notifikaci a odpověď na žádost doplňuje GameManager (každá jde jen jednou a jen adresátovi)
+        notification: null,
+        combatLogMessages: (game.combatLogMessages || []).map(entry => ({ ...entry, message: logForViewer(entry.message, playerIndex) })),
         animation: game.animation
     };
 }
 
-module.exports = { createPlayerView, sideOf };
+module.exports = { createPlayerView, sideOf, DEFAULT_CARD_BACK };

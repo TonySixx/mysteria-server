@@ -278,7 +278,9 @@ function assertUniqueIds(game, context) {
 function recordGameOver(game) {
     if (!game.gameOver || game.eventLog.entries.some(event => event.type === 'gameOver')) return;
     const draw = game.winner === 'draw';
-    game.eventLog.push('gameOver', { winner: SIDES[draw ? 0 : game.winner], reason: 'heroDefeated', surrenderedBy: null, ...(draw ? { draw: true } : {}) });
+    game.isDraw = draw;
+    if (draw) game.winner = null;
+    game.eventLog.push('gameOver', { winner: draw ? null : SIDES[game.winner], isDraw: draw, reason: draw ? 'draw' : 'heroDefeated', surrenderedBy: null });
 }
 
 // Server po každé akci: oba hráči dostanou nové události a stav

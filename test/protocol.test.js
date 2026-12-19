@@ -479,7 +479,9 @@ test('Neplatné indexy a tvary žádostí server odmítne dřív, než cokoli zm
         requests.push(['playCard', data], ['attack', data]);
     }
     for (const index of [...BAD_INDEXES, null, hand]) requests.push(['playCard', { cardIndex: index }]);
-    for (const index of [...BAD_INDEXES, field + 1]) requests.push(['playCard', { cardIndex: 0, destinationIndex: index }]);
+    // Pozice jednotky je 0..7; za koncem stolu (race s klientem) znamená konec, víc je nesmysl
+    void field;
+    for (const index of [...BAD_INDEXES, 8]) requests.push(['playCard', { cardIndex: 0, destinationIndex: index }]);
     for (const index of [...BAD_INDEXES, null, field]) requests.push(['attack', { attackerIndex: index, targetIndex: 0, isHeroTarget: false }]);
     for (const index of [...BAD_INDEXES, null, enemyField]) requests.push(['attack', { attackerIndex: 0, targetIndex: index, isHeroTarget: false }]);
     for (const index of [...BAD_INDEXES, 7]) requests.push(['attack', { attackerIndex: 0, targetIndex: index, isHeroTarget: true }]);
@@ -683,7 +685,7 @@ test('Socket poslouchá jen svou aktuální hru; po konci hry o listenery přijd
     const { manager, database } = createManager(t);
     void database;
     const socket = createSocket('human');
-    const GAME_EVENTS = ['playCard', 'attack', 'useHeroAbility', 'endTurn', 'surrender', 'resync', 'disconnect', 'chatMessage'];
+    const GAME_EVENTS = ['playCard', 'attack', 'useHeroAbility', 'endTurn', 'surrender', 'emote', 'resync', 'disconnect', 'chatMessage'];
     const counts = () => GAME_EVENTS.map(event => socket.listenerCount(event));
 
     const first = await manager.createAIGame(socket, 'easy');

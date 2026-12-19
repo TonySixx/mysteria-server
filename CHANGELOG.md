@@ -1,5 +1,39 @@
 # Changelog
 
+## [2026-12-19] Odpovědi na tahy, konec hry a napojení na databázi 2.0
+### Přidáno
+- Klient 2.0 se ohlásí `protocolVersion: 2`; klient 1.x dostává dál přesně stejné zprávy jako dřív
+- Každý tah klienta 2.0 (zahrání, útok, schopnost, konec tahu, vzdání, emoce) může nést `requestId` a server na něj vždy odpoví (`replies`, `replyTo`): přijato, nebo odmítnuto s kódem (`NOT_ENOUGH_MANA`, `TAUNT_BLOCKS` …) a anglickým textem
+- Notifikace pro klienta 2.0 je objekt `{ id, code, text }` a přijde právě jednou
+- Skutečná remíza: když padnou oba hrdinové najednou, `winner` je `null`, `isDraw: true` a hra se zapíše jako remíza (dřív jako výhra prvního hráče)
+- Stav hry říká, co hráč může udělat: `playable` u karet v ruce, `abilityUsable` u schopnosti, u jednotek `attackReady`, `sleeping` a `cannotAttack`. Server je počítá stejnými kontrolami, jakými tah přijímá
+- Ve stavu hry: `fatigueDamage`, rub karet obou hráčů (`cardBack`), `isAIGame` a obtížnost AI
+- Emoce (`emote`): šest pevných, nejvýš tři najednou a pak jedna za 2 s
+- Chat nese `senderSide` (`self` / `opponent`)
+- Klient 2.0 dostane `joinGameResponse { status: 'waiting' }` při čekání a `{ status: 'error', code }` při odmítnutí (např. nepřijaté podmínky)
+- `rewardEarned` dostane klient 2.0 po každé hře, i bez odměny; souhrn z databáze se předá beze změny
+- AI ve hře s klientem 2.0 hraje rychleji (0,6–0,9 s mezi akcemi), aby navazovala na animace
+- Balíček, hrdina, rub karet, jméno hráče, zápis výsledku a karty pro AI se berou přes vyměnitelná rozhraní; bez nich server používá dnešní tabulky (`game/backend/legacy.js`)
+- Testy: odpovědi a kódy, omezení odpovědí, remíza, jeden zápis výsledku, odpojení, fronta, hráči online, obnovení hry, chat, emoce, nápovědy v náhodných hrách proti enginu, barvy jmen v combat logu
+
+### Opraveno
+- Odpojení: hráč, který se do 30 s nevrátí, prohrává a hra se zapíše (dřív se hra mezi hráči nezapsala nikomu, takže šlo prohru obejít). Opakované odpojení téhož hráče už nespouští druhý časovač
+- Hra mezi hráči posílala `gameId` jako `{}`; teď je to text a `joinGameResponse` přijde před prvním stavem hry
+- Účet je ve frontě nejvýš jednou, nikdy nehraje sám se sebou a hraje nejvýš jednu hru najednou. Po konci hry může hned hrát další (dřív čekal 5 s)
+- Hráči online: seznam dostane jen ten, kdo o něj požádá, stav (hledá / ve hře / online) nastavuje server sám a odpojení starého spojení už nesmaže hráče, který je připojený jinde
+- Jméno hráče v combat logu se už nevkládá jako HTML (soupeř tak mohl spustit vlastní kód); log propustí jen značky `<span class="…">`
+- Combat log: každý hráč vidí své jméno jako své a soupeřovo jako soupeřovo; dvě zprávy (karta vrácená soupeři, Hand of Fate na konci tahu) měly barvy obráceně
+- Odmítnutý tah v prvním kole už nepromění Hand of Fate ve Fate Token
+- Všechny odpovědi na odmítnuté tahy jsou omezené na jednu za 250 ms, i ty, které klient 1.x dostával jako `error` (předchozí záznam to tvrdil, ale `error` omezené nebyly). Odpověď odložená omezením už po konci hry nepošle starý stav a nesmaže combat log
+- `destinationIndex` větší než stůl znamená pravý okraj (jako dřív) a u kouzel se ignoruje
+- Socket navázaný na běžící hru proti AI se už nemůže připojit do jiné hry téhož účtu
+- Notifikace se posílá jen jednou (dřív mohla přijít se dvěma stavy)
+
+### Změněno
+- Konec hry: nejdřív konečný stav oběma hráčům, potom zápis výsledku a `rewardEarned`
+- `docs/PROTOCOL.md`: verze protokolu, odpovědi a kódy, emoce, nápovědy, remíza, zápis výsledku, odpojení, hráči online, pořadí smrtí podle karet, konečný formát cílení a rozhraní pro `meta/app.js`
+- Odstraněn zbytečný zápis ceny Ancient Colossus před zahráním karty (cena se přepočítá před každým odesláním stavu)
+
 ## [2026-12-19] Kontrola požadavků klienta a zpřesnění událostí
 ### Opraveno
 - Server kontroluje každý údaj, který klient pošle (indexy karet a jednotek, cíl, `lastEventSeq`): přijme jen celé číslo v rozsahu nebo přesně popsaný cíl. Dřív šlo poslat třeba `'length'` nebo `'__proto__'`, takže útok „nikým“ spustil soupeřovu tajnou kartu nebo zapsal hodnoty do sdílených objektů serveru
