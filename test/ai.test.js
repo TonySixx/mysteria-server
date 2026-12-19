@@ -175,6 +175,7 @@ test('Neznámá nebo chybějící obtížnost znamená střední', () => {
 
 test('Když databáze neodpoví, AI použije uložené karty', async t => {
     t.mock.method(console, 'error', () => {});
-    const broken = { from: () => ({ select: async () => ({ data: null, error: new Error('nedostupná') }) }) };
+    const broken = async () => { throw new Error('nedostupná'); };
     assert.equal(await loadCatalog(broken), snapshotCatalog);
+    assert.equal(await loadCatalog(async () => null), snapshotCatalog);
 });

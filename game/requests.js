@@ -34,18 +34,22 @@ function isValidTarget(target) {
     return false;
 }
 
-// playCard { cardIndex, destinationIndex?, target? }
-// destinationIndex je pozice na stole 0..počet jednotek (včetně, tj. na konec), nebo null
+// playCard { cardIndex, destinationIndex?, target?, requestId? }
+// destinationIndex je pozice jednotky na stole 0..7, nebo null (na konec). Klient ji
+// počítá ze svého posledního stavu; když mezitím na stole jednotka ubyla, pozice
+// za koncem znamená konec stolu (tak to fungovalo vždycky). Kouzla a tajné karty
+// pozici nepoužívají, u nich se nekontroluje ani nepředává.
 function readPlayCard(game, playerIndex, data) {
     if (!isPlainObject(data)) return null;
     const player = game.players[playerIndex];
     const { cardIndex } = data;
-    const destinationIndex = isAbsent(data.destinationIndex) ? null : data.destinationIndex;
     const target = isAbsent(data.target) ? null : data.target;
     if (!isIndex(cardIndex, player.hand.length)) return null;
-    if (destinationIndex !== null && !isIndex(destinationIndex, player.field.length + 1)) return null;
     if (!isValidTarget(target)) return null;
-    return { cardIndex, destinationIndex, target };
+    if (player.hand[cardIndex].type !== 'unit') return { cardIndex, destinationIndex: null, target };
+    const destinationIndex = isAbsent(data.destinationIndex) ? null : data.destinationIndex;
+    if (destinationIndex !== null && !isIndex(destinationIndex, MAX_FIELD + 1)) return null;
+    return { cardIndex, destinationIndex: destinationIndex === null ? null : Math.min(destinationIndex, player.field.length), target };
 }
 
 // attack { attackerIndex, targetIndex, isHeroTarget }
@@ -77,4 +81,49 @@ function readLastEventSeq(data) {
     return isPlainObject(data) && Number.isInteger(data.lastEventSeq) ? data.lastEventSeq : null;
 }
 
-module.exports = { readPlayCard, readAttack, readHeroAbility, readLastEventSeq, isValidTarget, MAX_FIELD };
+// Číslo žádosti, které server vrátí odesílateli v odpovědi (replyTo). Nepovinné:
+// { requestId } chybí → undefined; nezáporné celé číslo → číslo; cokoli jiného → NaN
+// (žádost je pak neplatná, odpověď půjde bez čísla).
+function readRequestId(data) {
+    if (!isPlainObject(data) || isAbsent(data.requestId)) return undefined;
+    const { requestId } = data;
+    return Number.isSafeInteger(requestId) && requestId >= 0 ? requestId : NaN;
+}
+
+// emote { emote, requestId? }
+function readEmote(data) {
+    if (!isPlainObject(data) || typeof data.emote !== 'string') return null;
+    return EMOTES.includes(data.emote) ? data.emote : null;
+}
+
+// Emoce, které smí hráč poslat soupeři (pevný seznam, klient je ukazuje jako bubliny)
+const EMOTES = ['greetings', 'well_played', 'thanks', 'wow', 'oops', 'threaten'];
+
+// ---------------------------------------------------------------------------
+// Odmítnutí žádosti: stálý kód pro klienta 2.0 a anglický text
+
+const REJECTIONS = {
+    INVALID_REQUEST: 'Invalid request.',
+    NOT_YOUR_TURN: 'Not your turn!',
+    GAME_OVER: 'The game is over.',
+    NOT_ENOUGH_MANA: 'Not enough mana!',
+    BOARD_FULL: 'No space on the field!',
+    SECRET_ALREADY_ACTIVE: 'You already have this secret active!',
+    NO_VALID_TARGET: 'There is no valid target.',
+    TARGET_REQUIRED: 'Choose a target.',
+    INVALID_TARGET: 'That is not a valid target.',
+    UNIT_FROZEN: 'Frozen unit cannot attack!',
+    UNIT_CANNOT_ATTACK: 'This unit cannot attack right now!',
+    TAUNT_BLOCKS: 'You must attack the Taunt unit first!',
+    ABILITY_ALREADY_USED: 'Hero ability already used this turn!',
+    EMOTE_UNKNOWN: 'Unknown emote.',
+    RATE_LIMITED: 'Too many requests, slow down.'
+};
+
+// Odmítnutí { code, text }; text může upřesnit (např. daň Spell Breaker)
+const rejection = (code, text = REJECTIONS[code]) => ({ code, text });
+
+module.exports = {
+    readPlayCard, readAttack, readHeroAbility, readLastEventSeq, readRequestId, readEmote, isValidTarget,
+    MAX_FIELD, EMOTES, REJECTIONS, rejection
+};

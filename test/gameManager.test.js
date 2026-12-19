@@ -109,6 +109,8 @@ for (const difficulty of ['easy', 'medium', 'hard']) {
 
         await playAsHuman(context);
         await waitFor(() => socket.of('gameState').at(-1).gameOver, 'klient se nedozvěděl konec hry');
+        // Výsledek se zapisuje až po odeslání konečného stavu
+        await context.game().resultRecording;
         await waitFor(() => socket.of('chatMessage').length > 0, 'AI se po hře neozvala');
 
         const final = socket.of('gameState').at(-1);

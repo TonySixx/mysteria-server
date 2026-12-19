@@ -37,11 +37,12 @@ const REFRESH_INTERVAL = 10 * 60 * 1000;
 let cached = null;
 let cachedAt = 0;
 
-async function loadCatalog(supabase) {
+// getCards: async () => řádky tabulky cards (catalogProvider.getCards z GameManageru)
+async function loadCatalog(getCards) {
     if (cached && Date.now() - cachedAt < REFRESH_INTERVAL) return cached;
     try {
-        const { data, error } = await supabase.from('cards').select('*');
-        if (error) throw error;
+        const data = await getCards();
+        if (!Array.isArray(data)) throw new Error('karty nepřišly jako seznam');
         const missing = snapshot.filter(row => !data.some(card => card.name === row.name));
         if (missing.length > 0) {
             throw new Error(`v databázi chybí karty: ${missing.map(row => row.name).join(', ')}`);
