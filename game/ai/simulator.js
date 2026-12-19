@@ -8,6 +8,7 @@ const { playCardCommon, useHeroAbility, startNextTurn, getSpellTax, getSpellCast
 const { attack } = require('../combatLogic');
 const { createCardFromRow } = require('../cardFactory');
 const { shuffle, uniqueId } = require('../engineUtils');
+const { withoutInstanceIds } = require('../events');
 
 const MAX_FIELD = 7;
 const COLOSSUS_BASE_COST = 30;
@@ -86,14 +87,15 @@ function createWorld(game, playerIndex, catalog, rng) {
                 secrets: player.secrets.map(cloneCard)
             };
         }
-        return {
+        // Domyšlené karty identitu pro klienta nepotřebují (viz withoutInstanceIds)
+        return withoutInstanceIds(() => ({
             ...visible,
             hand: sampleCards(player.hand.length, catalog.sampling, rng),
             deck: sampleCards(player.deck.length, catalog.sampling, rng),
             secrets: shuffle(catalog.secrets, rng)
                 .slice(0, player.secrets.length)
                 .map(row => createCardFromRow(row, uniqueId('hidden')))
-        };
+        }));
     });
 
     return {

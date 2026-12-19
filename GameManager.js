@@ -9,8 +9,12 @@ const { getSignature } = require('./game/ai/simulator');
 const { HUMAN, AI } = require('./game/ai/seats');
 const { EventLog, SIDES } = require('./game/events');
 const { createPlayerView } = require('./game/playerView');
+const { readPlayCard, readAttack, readHeroAbility, readLastEventSeq } = require('./game/requests');
 
 const CHAT_MAX_LENGTH = 200;
+
+// Nejkratší odstup odpovědí jednomu hráči na resync a na odmítnuté žádosti (ms)
+const REPLY_INTERVAL = 250;
 
 // Jak dlouho AI čeká po své akci, aby hráč stihl sledovat, co se děje (ms)
 const AI_PAUSES = { playCard: 1900, attack: 2100, heroAbility: 1900 };
@@ -29,6 +33,9 @@ class GameManager {
         this.disconnectedPlayers = new Map(); // userId -> {gameId, disconnectTime}
         this.RECONNECT_TIMEOUT = 30000; // 30 sekund v milisekundách
         this.aiPace = 1; // Násobek pauz mezi akcemi AI, testy ho nastavují na 0
+        this.replyInterval = REPLY_INTERVAL;
+        // socket -> navázání na hru (listenery a odpovědi, které čekají na odeslání)
+        this.bindings = new WeakMap();
 
         // Inicializace Supabase klienta se service_role klíčem
         this.supabase = createClient(
@@ -355,20 +362,31 @@ class GameManager {
     setupGameListeners(gameId, socket, playerIndex) {
         console.log(`Nastavuji listenery pro hráče ${socket.id} v game ${gameId}`);
 
+        // Socket může být ještě navázaný na předchozí hru (třeba skončenou před chvílí);
+        // její listenery odebereme, aby zprávy nešly do dvou her najednou
+        this.unbindSocket(socket);
+        const binding = { gameId, playerIndex, socket, listeners: [], replies: new Map() };
+        this.bindings.set(socket, binding);
+        const on = (event, listener) => {
+            socket.on(event, listener);
+            binding.listeners.push([event, listener]);
+        };
+
         socket.join(gameId);
         console.log(`Hráč ${socket.id} připojen do místnosti ${gameId}`);
 
-        socket.on('playCard', (data) => {
+        on('playCard', (data) => {
             console.log(`Hráč ${socket.id} hraje kartu:`, data);
             this.handlePlayCard(gameId, playerIndex, data);
         });
 
-        socket.on('attack', (data) => {
+        on('attack', (data) => {
             console.log(`Hráč ${socket.id} útočí:`, data);
             const game = this.games.get(gameId);
 
-            if (!game || !data) {
-                console.log('Hra neexistuje nebo chybí data útoku');
+            // Po konci hry se herní akce tiše ignorují
+            if (!game || game.gameOver) {
+                console.log('Hra neexistuje nebo skončila');
                 return;
             }
 
@@ -378,29 +396,22 @@ class GameManager {
                 return;
             }
 
-            const attacker = game.players[playerIndex].field[data.attackerIndex];
-            if (attacker && attacker.hasAttacked) {
-                console.log('Jednotka již útočila v tomto kole');
-                socket.emit('gameState', {
-                    ...this.viewWithEvents(game, playerIndex),
-                    notification: {
-                        message: 'Tato jednotka již v tomto kole útočila!',
-                        forPlayer: playerIndex
-                    }
-                });
-                return;
-            }
-
             this.handleAttack(gameId, playerIndex, data);
         });
 
         // Přidáme listener pro použití hrdinské schopnosti
-        socket.on('useHeroAbility', () => {
+        on('useHeroAbility', (data) => {
             console.log(`Hráč ${socket.id} používá hrdinskou schopnost`);
             const game = this.games.get(gameId);
 
-            if (!game) {
-                console.log('Hra neexistuje');
+            // Po konci hry se herní akce tiše ignorují
+            if (!game || game.gameOver) {
+                console.log('Hra neexistuje nebo skončila');
+                return;
+            }
+
+            if (!readHeroAbility(data)) {
+                this.rejectRequest(gameId, playerIndex);
                 return;
             }
 
@@ -426,28 +437,30 @@ class GameManager {
             this.handleHeroAbility(gameId, playerIndex);
         });
 
-        socket.on('endTurn', () => {
+        on('endTurn', () => {
             console.log(`Hráč ${socket.id} končí tah`);
             this.handleEndTurn(gameId, playerIndex);
         });
 
         // Hráč se vzdává; hra končí hned a vyhrává soupeř
-        socket.on('surrender', () => {
+        on('surrender', () => {
             console.log(`Hráč ${socket.id} se vzdává ve hře ${gameId}`);
             this.handleSurrender(gameId, playerIndex);
         });
 
-        // Klient zjistil, že mu chybí události, a chce je poslat znovu
-        socket.on('resync', (data) => {
-            this.handleResync(gameId, playerIndex, socket, data);
+        // Klient zjistil, že mu chybí události, a chce je poslat znovu. Odpověď je
+        // omezená (viz throttledReply), aby zahlcení žádostmi nestálo server výkon.
+        on('resync', (data) => {
+            const lastEventSeq = readLastEventSeq(data);
+            this.throttledReply(binding, 'resync', () => this.handleResync(gameId, playerIndex, socket, { lastEventSeq }));
         });
 
-        socket.on('disconnect', () => {
+        on('disconnect', () => {
             console.log(`Hráč ${socket.id} se odpojil z game ${gameId}`);
             this.handleDisconnect(gameId, playerIndex);
         });
 
-        socket.on('chatMessage', (data) => {
+        on('chatMessage', (data) => {
             const game = this.games.get(gameId);
             if (!game) return;
 
@@ -468,6 +481,69 @@ class GameManager {
                 game.ai.chat.onPlayerMessage(message);
             }
         });
+    }
+
+    // Odebere listenery, kterými je socket navázaný na hru, a zruší jeho čekající
+    // odpovědi. S gameId jen tehdy, když je socket navázaný právě na tuto hru.
+    unbindSocket(socket, gameId) {
+        const binding = socket && this.bindings.get(socket);
+        if (!binding || (gameId !== undefined && binding.gameId !== gameId)) return;
+        this.bindings.delete(socket);
+        const off = socket.off || socket.removeListener;
+        if (typeof off === 'function') {
+            for (const [event, listener] of binding.listeners) off.call(socket, event, listener);
+        }
+        for (const reply of binding.replies.values()) clearTimeout(reply.timer);
+        if (typeof socket.leave === 'function') socket.leave(binding.gameId);
+    }
+
+    // Odpověď jen tomuto hráči, nejvýš jedna za replyInterval pro každý druh (kind).
+    // Žádosti v kratším odstupu se sloučí: na konci intervalu se odpoví jednou,
+    // podle poslední z nich a s tehdy aktuálním stavem. Klient tak odpověď dostane
+    // vždy, jen nejvýš čtyřikrát za sekundu.
+    throttledReply(binding, kind, send) {
+        let reply = binding.replies.get(kind);
+        if (!reply) {
+            reply = { lastAt: -Infinity, timer: null, send: null };
+            binding.replies.set(kind, reply);
+        }
+        reply.send = send;
+        if (reply.timer) return;
+
+        const flush = () => {
+            reply.timer = null;
+            // Socket mezitím mohl přejít do jiné hry nebo se odpojit
+            if (this.bindings.get(binding.socket) !== binding) return;
+            const pending = reply.send;
+            reply.send = null;
+            reply.lastAt = Date.now();
+            pending();
+        };
+        const delay = reply.lastAt + this.replyInterval - Date.now();
+        if (delay <= 0) flush();
+        else reply.timer = setTimeout(flush, delay);
+    }
+
+    // Odmítnutá žádost (neplatná data, cizí tah, pravidla enginu): ve hře se nic
+    // nezměnilo, proto stav a důvod dostane jen hráč, který žádost poslal, a soupeř
+    // nedostane nic. Odpovědi jsou omezené stejně jako resync.
+    rejectRequest(gameId, playerIndex, message = null) {
+        const game = this.games.get(gameId);
+        const socket = game?.players[playerIndex]?.socket;
+        if (!socket || socket.isAI) return;
+
+        const send = () => {
+            const current = this.games.get(gameId);
+            if (!current) return;
+            const view = this.viewWithEvents(current, playerIndex);
+            if (message) view.notification = message;
+            socket.emit('gameState', view);
+            // Zprávy do combat logu by jinak s příštím stavem dostal i soupeř
+            current.combatLogMessages = [];
+        };
+        const binding = this.bindings.get(socket);
+        if (binding && binding.gameId === gameId) this.throttledReply(binding, 'rejected', send);
+        else send();
     }
 
     // Generování unikátního ID hry
@@ -579,22 +655,18 @@ class GameManager {
         if (!game || game.gameOver) return;
 
         if (game.currentPlayer !== playerIndex) {
-            game.notification = {
-                message: 'Not your turn!',
-                forPlayer: playerIndex
-            };
-            this.broadcastGameState(gameId);
+            this.rejectRequest(gameId, playerIndex, 'Not your turn!');
             return;
         }
 
-        const { cardIndex, destinationIndex, target } = data || {};
+        // Neplatné indexy, nebo karta, kterou hráč v ruce už nemá
+        const request = readPlayCard(game, playerIndex, data);
+        if (!request) {
+            this.rejectRequest(gameId, playerIndex);
+            return;
+        }
+        const { cardIndex, destinationIndex, target } = request;
         const card = game.players[playerIndex].hand[cardIndex];
-
-        // Klient mohl poslat kartu, kterou už hráč v ruce nemá
-        if (!card) {
-            this.broadcastGameState(gameId);
-            return;
-        }
 
         // Speciální logika pro Ancient Colossus
         if (card.name === 'Ancient Colossus') {
@@ -602,46 +674,53 @@ class GameManager {
             card.manaCost = Math.max(1, 30 - game.deadMinionsCount);
         }
 
-        // Přidáme animační data před provedením akce
-        if (card.type === 'secret') {
-            // Pro tajné karty vytvoříme speciální animaci, která nezobrazuje konkrétní kartu
-            game.animation = {
-                type: 'playCard',
-                player: game.players[playerIndex].username,
-                playerIndex: playerIndex,
-                card: {
-                    id: `secret-${Date.now()}`,
-                    name: 'Secret',
-                    type: 'secret',
-                    manaCost: card.manaCost,
-                    image: 'secretCard'
-                },
-                sourceIndex: cardIndex,
-                targetIndex: destinationIndex
-            };
-        } else {
-            game.animation = {
-                type: 'playCard',
-                player: game.players[playerIndex].username,
-                playerIndex: playerIndex,
-                card: card,
-                sourceIndex: cardIndex,
-                targetIndex: destinationIndex
-            };
-        }
-
+        const eventsBefore = game.eventLog.head;
         const updatedState = playCardCommon(game, playerIndex, cardIndex, target, destinationIndex);
 
         if (updatedState.notification) {
             game.notification = updatedState.notification;
         }
 
+        // Animace jen u karty, která opravdu odešla z ruky. Dřív se nastavila
+        // před kontrolou pravidel a soupeř se z ní dozvěděl i kartu, kterou hráč
+        // zahrát nesměl a která mu zůstala v ruce.
+        if (!updatedState.players[playerIndex].hand.includes(card)) {
+            game.animation = updatedState.animation = this.playCardAnimation(game, playerIndex, card, cardIndex, destinationIndex);
+        }
+
         if (updatedState.gameOver) {
             await this.finishGame(gameId, game, updatedState);
+        } else if (updatedState.eventLog.head === eventsBefore) {
+            // Engine tah odmítl a nic se nestalo: odpověď jen hráči
+            this.games.set(gameId, updatedState);
+            this.rejectRequest(gameId, playerIndex);
         } else {
             this.games.set(gameId, updatedState);
             this.broadcastGameState(gameId);
         }
+    }
+
+    // Stará animace zahrání karty pro dnešního klienta
+    playCardAnimation(game, playerIndex, card, cardIndex, destinationIndex) {
+        const animation = {
+            type: 'playCard',
+            player: game.players[playerIndex].username,
+            playerIndex: playerIndex,
+            card: card,
+            sourceIndex: cardIndex,
+            targetIndex: destinationIndex
+        };
+        if (card.type === 'secret') {
+            // Tajná karta zůstává skrytá: žádné jméno, engine id ani instanceId
+            animation.card = {
+                id: `secret-${Date.now()}`,
+                name: 'Secret',
+                type: 'secret',
+                manaCost: card.manaCost,
+                image: 'secretCard'
+            };
+        }
+        return animation;
     }
 
     async handleAttack(gameId, playerIndex, data) {
@@ -649,52 +728,56 @@ class GameManager {
         if (!game || game.gameOver) return;
 
         if (game.currentPlayer !== playerIndex) {
-            game.notification = {
-                message: 'Not your turn!',
-                forPlayer: playerIndex
-            };
-            this.broadcastGameState(gameId);
+            this.rejectRequest(gameId, playerIndex, 'Not your turn!');
             return;
         }
 
-        // Přidáme animační data před provedením útoku
-        const attacker = game.players[playerIndex].field[data.attackerIndex];
-        let target;
-        if (data.isHeroTarget) {
-            target = {
-                type: 'hero',
-                name: game.players[1 - playerIndex].username
-            };
-        } else {
-            target = game.players[1 - playerIndex].field[data.targetIndex];
-        }
-
-        // Jednotka mezitím mohla ze stolu zmizet
+        // Neplatné indexy, nebo jednotka mezitím ze stolu zmizela
+        const request = readAttack(game, playerIndex, data);
+        const attacker = request && game.players[playerIndex].field[request.attackerIndex];
+        const target = request && (request.isHeroTarget
+            ? { type: 'hero', name: game.players[1 - playerIndex].username }
+            : game.players[1 - playerIndex].field[request.targetIndex]);
         if (!attacker || !target) {
-            this.broadcastGameState(gameId);
+            this.rejectRequest(gameId, playerIndex);
+            return;
+        }
+        const { attackerIndex, targetIndex, isHeroTarget } = request;
+
+        if (attacker.hasAttacked) {
+            console.log('Jednotka již útočila v tomto kole');
+            this.rejectRequest(gameId, playerIndex, 'Tato jednotka již v tomto kole útočila!');
             return;
         }
 
-        game.animation = {
-            type: 'attack',
-            player: game.players[playerIndex].username,
-            card: attacker,
-            target: target,
-            sourceIndex: data.attackerIndex,
-            targetIndex: data.targetIndex,
-            isHeroTarget: data.isHeroTarget
-        };
-
+        const eventsBefore = game.eventLog.head;
         const updatedState = attack(
-            data.attackerIndex,
-            data.targetIndex,
-            data.isHeroTarget,
+            attackerIndex,
+            targetIndex,
+            isHeroTarget,
             false
         )(game);
 
         if (updatedState.notification) {
             game.notification = updatedState.notification;
         }
+
+        // Odmítnutý útok (zmražená jednotka, Taunt...) nic nezměnil: odpověď jen hráči
+        if (!updatedState.gameOver && updatedState.eventLog.head === eventsBefore) {
+            this.games.set(gameId, updatedState);
+            this.rejectRequest(gameId, playerIndex);
+            return;
+        }
+
+        game.animation = updatedState.animation = {
+            type: 'attack',
+            player: game.players[playerIndex].username,
+            card: attacker,
+            target: target,
+            sourceIndex: attackerIndex,
+            targetIndex: targetIndex,
+            isHeroTarget: isHeroTarget
+        };
 
         if (updatedState.gameOver) {
             await this.finishGame(gameId, game, updatedState);
@@ -759,7 +842,14 @@ class GameManager {
         const game = this.games.get(gameId);
         if (!game) return;
 
-        game.players.forEach(player => this.playerGameMap.delete(player.socket.id));
+        game.players.forEach(player => {
+            // Hráč mohl mezitím začít novou hru; její záznam necháme. (handlePlayerJoin
+            // sem ukládá Promise z createGame místo id, takový záznam patří této hře.)
+            const mapped = this.playerGameMap.get(player.socket.id);
+            if (mapped === gameId || typeof mapped !== 'string') this.playerGameMap.delete(player.socket.id);
+            // Listenery hry na socketu by jinak zůstaly navždy (a s každou hrou přibývaly)
+            this.unbindSocket(player.socket, gameId);
+        });
         if (game.ai) {
             game.ai.chat.stop();
         }
@@ -851,7 +941,8 @@ class GameManager {
         const game = this.games.get(gameId);
         if (!game) return false;
 
-        // Aktualizujeme socket v game state
+        // Aktualizujeme socket v game state; starý socket už hru ovládat nesmí
+        this.unbindSocket(game.players[playerIndex].socket, gameId);
         game.players[playerIndex].socket = socket;
         this.playerGameMap.set(socket.id, gameId);
         this.disconnectedPlayers.delete(userId);
@@ -1252,23 +1343,31 @@ class GameManager {
             return;
         }
 
-        // Přidáme animační data před provedením akce
-        game.animation = {
+        // Vytvoříme nový stav pomocí funkce useHeroAbility
+        const eventsBefore = game.eventLog.head;
+        const newState = useHeroAbility(game, playerIndex);
+
+        // Pokud funkce vrátila false nebo undefined, něco se nepovedlo
+        if (!newState) {
+            console.log('Použití schopnosti se nezdařilo');
+            return;
+        }
+
+        // Schopnost se nepoužila (už použitá, málo many): odpověď jen hráči
+        if (!newState.gameOver && newState.eventLog.head === eventsBefore) {
+            this.games.set(gameId, newState);
+            this.rejectRequest(gameId, playerIndex);
+            return;
+        }
+
+        // Animační data jen pro použitou schopnost
+        game.animation = newState.animation = {
             type: 'heroAbility',
             player: game.players[playerIndex].username,
             hero: game.players[playerIndex].hero,
             target: game.players[1 - playerIndex].hero, // Pro Mage
             isHealing: game.players[playerIndex].hero.id === 2 // Pro Priest
         };
-
-        // Vytvoříme nový stav pomocí funkce useHeroAbility
-        const newState = useHeroAbility(game, playerIndex);
-        
-        // Pokud funkce vrátila false nebo undefined, něco se nepovedlo
-        if (!newState) {
-            console.log('Použití schopnosti se nezdařilo');
-            return;
-        }
 
         // Kontrola konce hry
         if (newState.gameOver) {

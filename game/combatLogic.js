@@ -688,15 +688,22 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
     }
 
     // Upravíme logiku pro Cursed Warrior - aplikujeme dvojnásobné poškození vždy
+    // Druhý zásah má vlastní spouštěč (kletbu zasažené jednotky), aby se nepřipsal
+    // k jinému spouštěči útočníka, třeba k zmražení od Frost Giant
+    const curseHit = (unit, owner, amount, extra) => {
+        if (!recording || E.isDead(state, unit) || !(amount > 0)) return;
+        E.triggered(state, unit, owner, 'curse');
+        E.unitDamaged(state, unit, owner, amount, E.unitEntity(unit, owner), { cursed: true, ...extra });
+    };
     if (attacker.isCursed && !attackerDivineShieldBrokenInThisCombat && !defenderMissed) {
         attacker.health -= defender.attack; // Druhé poškození pro útočníka
-        E.unitDamaged(state, attacker, attackerPlayerIndex, defender.attack, defenderRef, { cursed: true, counterAttack: true });
+        curseHit(attacker, attackerPlayerIndex, defender.attack, { counterAttack: true });
         E.unitDeath(state, attacker, attackerPlayerIndex);
         addCombatLogMessage(state, `<span class="spell-name">${attacker.name}</span> takes <span class="damage">double damage (${defender.attack * 2})</span> due to curse`);
     }
     if (defender.isCursed && !defenderDivineShieldBrokenInThisCombat && !attackerMissed) {
         defender.health -= attacker.attack; // Druhé poškození pro obránce
-        E.unitDamaged(state, defender, defenderPlayerIndex, attacker.attack, attackerRef, { cursed: true });
+        curseHit(defender, defenderPlayerIndex, attacker.attack);
         E.unitDeath(state, defender, defenderPlayerIndex);
         addCombatLogMessage(state, `<span class="spell-name">${defender.name}</span> takes <span class="damage">double damage (${attacker.attack * 2})</span> due to curse`);
     }

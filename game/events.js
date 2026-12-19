@@ -23,8 +23,10 @@ const ID_LENGTH = 12;
 const IDS_PER_BATCH = 512;
 let idPool = '';
 let idOffset = 0;
+let idsSuspended = false;
 
 function createInstanceId() {
+    if (idsSuspended) return null;
     if (idOffset >= idPool.length) {
         idPool = crypto.randomBytes(IDS_PER_BATCH * 9).toString('base64url');
         idOffset = 0;
@@ -32,6 +34,20 @@ function createInstanceId() {
     const id = idPool.slice(idOffset, idOffset + ID_LENGTH);
     idOffset += ID_LENGTH;
     return id;
+}
+
+// Karty vytvořené uvnitř fn dostanou instanceId null. Jen pro karty, které si AI
+// při plánování domýšlí (soupeřova ruka, balíček a tajné karty): do skutečné hry
+// ani k hráči se nikdy nedostanou a simulace bez eventLog identitu nečte.
+// fn musí být synchronní, jinak by bez identity vznikly i karty jiných her.
+function withoutInstanceIds(fn) {
+    const previous = idsSuspended;
+    idsSuspended = true;
+    try {
+        return fn();
+    } finally {
+        idsSuspended = previous;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -81,6 +97,9 @@ function cardData(card) {
         data.hasTaunt = Boolean(card.hasTaunt);
         data.hasDivineShield = Boolean(card.hasDivineShield);
         data.frozen = Boolean(card.frozen);
+        // Vlastnosti, které si jednotka nastaví při vyložení (Cursed Warrior, Blind Assassin)
+        data.isCursed = Boolean(card.isCursed);
+        data.isBlind = Boolean(card.isBlind);
     }
     return data;
 }
@@ -412,6 +431,7 @@ function unitSummoned(state, unit, owner, reason, source) {
 
 module.exports = {
     createInstanceId,
+    withoutInstanceIds,
     EventLog,
     SIDES,
     CardView,

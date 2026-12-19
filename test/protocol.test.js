@@ -12,7 +12,7 @@ const { DIFFICULTIES } = require('../game/ai/difficulties');
 const { TUNED_DECKS } = require('../game/ai/decks');
 const { HEROES } = require('../game/ai/heroes');
 const { HUMAN, AI } = require('../game/ai/seats');
-const { cards } = require('./helpers');
+const { cards, createKnowledge, assertHiddenCardsBare } = require('./helpers');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -89,6 +89,8 @@ function createSocket(userId) {
         username: userId,
         join() {},
         on: (event, listener) => listeners.on(event, listener),
+        off: (event, listener) => listeners.off(event, listener),
+        listenerCount: event => listeners.listenerCount(event),
         emit: (event, data) => { received.push({ event, data }); },
         client: (event, data) => listeners.emit(event, data),
         of: event => received.filter(item => item.event === event).map(item => item.data),
@@ -286,7 +288,8 @@ test('Vzdání mezi hráči: vítěz soupeř, statistiky a odměny jen jednou, o
 });
 
 test('Soupeř nevidí karty z ruky, lízání ani tajné karty, ani v událostech', async t => {
-    const { sockets: [alice, bob], game } = await startPvPGame(t);
+    const { manager, sockets: [alice, bob], game } = await startPvPGame(t);
+    manager.replyInterval = 0;
     const state = game();
     const secret = cards(['Counterspell'])[0];
     state.players[0].hand.unshift(secret);
@@ -314,7 +317,8 @@ test('Soupeř nevidí karty z ruky, lízání ani tajné karty, ani v událostec
 });
 
 test('resync pošle chybějící události; neplatné číslo jen celý stav', async t => {
-    const { sockets: [alice], game } = await startPvPGame(t);
+    const { manager, sockets: [alice], game } = await startPvPGame(t);
+    manager.replyInterval = 0;
     alice.client('endTurn');
     await sleep(5);
     const head = game().eventLog.head;
@@ -325,13 +329,15 @@ test('resync pošle chybějící události; neplatné číslo jen celý stav', a
     assert.deepEqual(resent.events.map(event => event.seq), Array.from({ length: head - 1 }, (_, i) => i + 2));
     assert.equal(resent.eventSeq, head);
 
-    for (const lastEventSeq of [head + 5, -1, 'x', 1.5, null]) {
+    for (const lastEventSeq of [head + 5, -1, 'x', 1.5, null, { valueOf: () => 2 }, [2], '2']) {
         alice.client('resync', { lastEventSeq });
         assert.deepEqual(finalView(alice).events, []);
         assert.equal(finalView(alice).eventSeq, head);
     }
-    alice.client('resync');
-    assert.deepEqual(finalView(alice).events, []);
+    for (const data of [undefined, null, 'x', 5, [1]]) {
+        alice.client('resync', data);
+        assert.deepEqual(finalView(alice).events, []);
+    }
 
     // Po resync se už doručené události znovu neposílají
     game().currentPlayer = 0;
@@ -412,4 +418,314 @@ test('Vzdání během čekání na odpojeného soupeře: časovač už nic nepo�
     assert.equal(game().eventLog.entries.filter(event => event.type === 'gameOver').length, 1);
     assert.equal(database.history.length, 1);
     assert.equal(database.history[0].winner_id, 'bob');
+});
+
+// ---------------------------------------------------------------------------
+// Neplatné a odmítnuté žádosti
+
+// Stav hry, který žádná odmítnutá žádost nesmí změnit
+function fingerprint(game) {
+    return JSON.stringify({
+        head: game.eventLog.head,
+        currentPlayer: game.currentPlayer,
+        players: game.players.map(player => ({
+            hero: player.hero.health,
+            used: Boolean(player.hero.hasUsedAbility),
+            mana: player.mana,
+            hand: player.hand.map(item => [item.instanceId, item.manaCost]),
+            deck: player.deck.length,
+            field: player.field.map(unit => [unit.instanceId, unit.attack, unit.health, unit.hasAttacked, unit.frozen]),
+            secrets: player.secrets.map(item => item.instanceId)
+        }))
+    });
+}
+
+// Nesmyslné indexy včetně klíčů, které by v enginu sáhly na Array.prototype
+const BAD_INDEXES = ['__proto__', 'length', 'constructor', 'toString', 'hasOwnProperty', '0', '', 1.5, -1, -0.5, 1e300, 2 ** 53,
+    Infinity, NaN, true, false, {}, [], [0], { valueOf: () => 0 }, JSON.parse('{"__proto__": {"health": 1}}')];
+
+function assertPrototypeClean() {
+    assert.deepEqual(Object.keys(Array.prototype), []);
+    assert.deepEqual(Object.keys(Object.prototype), []);
+    assert.equal([].health, undefined);
+    assert.equal([].hasAttacked, undefined);
+}
+
+async function startValidationGame(t) {
+    const context = await startPvPGame(t);
+    const { manager, sockets: [alice, bob], game } = context;
+    manager.replyInterval = 0;
+    const state = game();
+    state.players[0].mana = state.players[0].maxMana = 10;
+    state.players[0].hand.unshift(...cards(['Earth Golem', 'Fireball']));
+    state.players[0].field = cards(['Stone Guardian', 'Shield Bearer']);
+    state.players[0].field.forEach(unit => { unit.canAttack = true; });
+    state.players[1].field = cards(['Earth Golem']);
+    state.players[1].secrets = cards(['Explosive Trap']);
+    return { ...context, alice, bob };
+}
+
+test('Neplatné indexy a tvary žádostí server odmítne dřív, než cokoli změní, a odpoví jen odesílateli', async t => {
+    const { manager, alice, bob, game, errors } = await startValidationGame(t);
+    const before = fingerprint(game());
+    const bobBefore = bob.of('gameState').length;
+    const repliesBefore = alice.of('gameState').length;
+    const hand = game().players[0].hand.length;
+    const field = game().players[0].field.length;
+    const enemyField = game().players[1].field.length;
+
+    const requests = [];
+    for (const data of [undefined, null, 'playCard', 42, [], [0]]) {
+        requests.push(['playCard', data], ['attack', data]);
+    }
+    for (const index of [...BAD_INDEXES, null, hand]) requests.push(['playCard', { cardIndex: index }]);
+    for (const index of [...BAD_INDEXES, field + 1]) requests.push(['playCard', { cardIndex: 0, destinationIndex: index }]);
+    for (const index of [...BAD_INDEXES, null, field]) requests.push(['attack', { attackerIndex: index, targetIndex: 0, isHeroTarget: false }]);
+    for (const index of [...BAD_INDEXES, null, enemyField]) requests.push(['attack', { attackerIndex: 0, targetIndex: index, isHeroTarget: false }]);
+    for (const index of [...BAD_INDEXES, 7]) requests.push(['attack', { attackerIndex: 0, targetIndex: index, isHeroTarget: true }]);
+    for (const flag of ['yes', 1, 0, {}, [], 'true']) requests.push(['attack', { attackerIndex: 0, targetIndex: 0, isHeroTarget: flag }]);
+    const badTargets = ['hero', 5, [], {}, { kind: 'hero' }, { kind: 'hero', owner: 'them' }, { kind: 'hero', owner: 'self', extra: 1 },
+        { kind: 'unit', owner: 'opponent' }, { kind: 'unit', owner: 'opponent', instanceId: 5 }, { kind: 'unit', owner: 'opponent', instanceId: '' },
+        { kind: 'unit', owner: 'opponent', instanceId: 'x'.repeat(65) }, { kind: 'spell', owner: 'self' },
+        JSON.parse('{"kind": "hero", "owner": "self", "__proto__": {"health": 1}}')];
+    for (const target of badTargets) {
+        requests.push(['playCard', { cardIndex: 1, target }]);
+        requests.push(['useHeroAbility', { target }]);
+    }
+    for (const data of ['x', 5, [], [{ kind: 'hero', owner: 'opponent' }]]) requests.push(['useHeroAbility', data]);
+
+    for (const [event, data] of requests) {
+        alice.client(event, data);
+        assertPrototypeClean();
+    }
+    await sleep(5);
+
+    assert.equal(fingerprint(game()), before, 'stav se nezměnil');
+    assert.equal(game().players[1].secrets.length, 1, 'Explosive Trap se nespustil');
+    assert.equal(bob.of('gameState').length, bobBefore, 'soupeř nedostal nic');
+    // Každá odmítnutá žádost dostala odpověď jen pro odesílatele, bez událostí
+    const replies = alice.of('gameState').slice(repliesBefore);
+    assert.equal(replies.length, requests.length);
+    assert.ok(replies.every(view => view.events.length === 0 && view.animation === null));
+    assertPrototypeClean();
+    assert.equal(errors.mock.callCount(), 0);
+
+    // Hra jde dál normálně
+    alice.client('attack', { attackerIndex: 0, targetIndex: 0, isHeroTarget: false });
+    assert.ok(game().eventLog.head > JSON.parse(before).head);
+    assert.equal(bob.of('gameState').length, bobBefore + 1);
+    assertPrototypeClean();
+    void manager;
+});
+
+test('Útok s indexem __proto__ už nezmění Array.prototype ani nespustí soupeřovu past', async t => {
+    const { alice, bob, game } = await startValidationGame(t);
+    const head = game().eventLog.head;
+    alice.client('attack', { attackerIndex: 0, targetIndex: '__proto__', isHeroTarget: false });
+    alice.client('attack', { attackerIndex: '__proto__', targetIndex: 0, isHeroTarget: true });
+    alice.client('attack', { attackerIndex: 'length', targetIndex: 0, isHeroTarget: true });
+    assertPrototypeClean();
+    assert.equal(game().eventLog.head, head);
+    assert.equal(game().players[1].secrets.length, 1);
+    assert.deepEqual(game().players.map(player => player.hero.health), [30, 30]);
+    assert.equal(bob.of('gameState').length, 1);
+});
+
+test('Záplava neplatných žádostí: log neroste, soupeř nedostane nic a odpovědí je nejvýš jedna za interval', async t => {
+    const { manager, alice, bob, game } = await startValidationGame(t);
+    manager.replyInterval = 60;
+    const head = game().eventLog.head;
+    const bobBefore = bob.of('gameState').length;
+    const repliesBefore = alice.of('gameState').length;
+    for (let i = 0; i < 10000; i++) alice.client('attack', { attackerIndex: '__proto__', targetIndex: 0, isHeroTarget: true });
+    // Hned jedna odpověď, zbytek se sloučí do jedné na konci intervalu
+    assert.equal(alice.of('gameState').length - repliesBefore, 1);
+    await sleep(120);
+    assert.equal(alice.of('gameState').length - repliesBefore, 2);
+    assert.equal(game().eventLog.head, head);
+    assert.equal(bob.of('gameState').length, bobBefore);
+    assertPrototypeClean();
+});
+
+test('Tah odmítnutý pravidly: soupeř nedostane nic, ani animaci, ani kartu', async t => {
+    const { manager, sockets: [alice, bob], game } = await startPvPGame(t);
+    manager.replyInterval = 0;
+    const state = game();
+    state.players[0].field = cards(Array(7).fill('Stone Guardian'));
+    const [phoenix] = cards(['Phoenix']);
+    state.players[0].hand.unshift(phoenix);
+    state.players[0].mana = state.players[0].maxMana = 10;
+    state.players[1].field = cards(['Earth Golem']);
+    const head = state.eventLog.head;
+    const bobBefore = bob.of('gameState').length;
+
+    // Plný stůl
+    alice.client('playCard', { cardIndex: 0, destinationIndex: 0 });
+    let reply = finalView(alice);
+    assert.equal(reply.notification, 'No space on the field!');
+    assert.equal(reply.animation, null);
+    assert.deepEqual(reply.events, []);
+    // Zmražená jednotka
+    game().players[0].field[0].frozen = true;
+    alice.client('attack', { attackerIndex: 0, targetIndex: 0, isHeroTarget: false });
+    assert.equal(finalView(alice).notification, 'Frozen unit cannot attack!');
+    // Jednotka, která už útočila
+    game().players[0].field[1].hasAttacked = true;
+    alice.client('attack', { attackerIndex: 1, targetIndex: 0, isHeroTarget: false });
+    assert.equal(finalView(alice).notification, 'Tato jednotka již v tomto kole útočila!');
+    // Cizí tah
+    bob.client('playCard', { cardIndex: 0 });
+    reply = finalView(bob);
+    assert.equal(reply.notification, 'Not your turn!');
+
+    assert.equal(game().eventLog.head, head);
+    assert.equal(bob.of('gameState').length, bobBefore + 1, 'Bob dostal jen odpověď na svou žádost');
+    assert.ok(!JSON.stringify(bob.of('gameState')).includes('Phoenix'));
+    assert.ok(alice.of('gameState').every(view => !view.animation));
+    assert.equal(game().animation, null);
+    assert.ok(game().players[0].hand.includes(phoenix));
+});
+
+test('Animace zahrané karty jen po úspěšném zahrání; tajná karta bez jména a identity', async t => {
+    const { manager, sockets: [alice, bob], game } = await startPvPGame(t);
+    manager.replyInterval = 0;
+    const state = game();
+    const [golem, trap] = cards(['Earth Golem', 'Explosive Trap']);
+    state.players[0].hand.unshift(golem, trap);
+    state.players[0].mana = state.players[0].maxMana = 10;
+
+    alice.client('playCard', { cardIndex: 0, destinationIndex: 0 });
+    let animation = finalView(bob).animation;
+    assert.deepEqual([animation.type, animation.card.name, animation.card.instanceId, animation.playerIndex], ['playCard', 'Earth Golem', golem.instanceId, 0]);
+
+    alice.client('playCard', { cardIndex: 0 });
+    animation = finalView(bob).animation;
+    assert.deepEqual(Object.keys(animation.card).sort(), ['id', 'image', 'manaCost', 'name', 'type']);
+    assert.deepEqual([animation.card.name, animation.card.type, animation.card.image], ['Secret', 'secret', 'secretCard']);
+    assert.ok(!JSON.stringify(finalView(bob)).includes('Explosive Trap'));
+    assert.ok(!JSON.stringify(finalView(bob)).includes(trap.id));
+
+    // Další stav už animaci nenese
+    alice.client('endTurn');
+    assert.equal(finalView(bob).animation, null);
+});
+
+test('Ve zprávách soupeři není nic ze skrytých karet, v žádném poli', async t => {
+    const { manager, sockets: [alice, bob], game, gameId } = await startPvPGame(t);
+    manager.replyInterval = 0;
+    const knowledge = createKnowledge(1);
+    knowledge.learnFromState(game());
+    // Každou zprávu pro Boba zkontrolujeme v okamžiku odeslání (stav se pak dál mění)
+    const checked = [];
+    const emit = bob.emit;
+    bob.emit = (event, data) => {
+        const payload = JSON.parse(JSON.stringify(data === undefined ? null : data));
+        const current = manager.games.get(gameId);
+        if (event === 'gameState') knowledge.learnFromEvents(payload.events);
+        assertHiddenCardsBare(payload, knowledge.hiddenCards(current), `zpráva ${event} #${checked.length}`);
+        knowledge.learnFromState(current);
+        checked.push({ event, payload });
+        emit(event, data);
+    };
+
+    const state = game();
+    const marked = cards(['Phoenix', 'Counterspell', 'Mind Copy', 'Sacred Dragon']);
+    const bobNames = new Set([...state.players[1].hand, ...state.players[1].deck].map(item => item.name));
+    assert.ok(marked.every(item => !bobNames.has(item.name)), 'testovací karty Bob sám nemá');
+    state.players[0].hand.unshift(...marked);
+    state.players[0].deck.push(...cards(['Hellfire']));
+    state.players[0].mana = state.players[0].maxMana = 10;
+    state.players[0].field = cards(Array(7).fill('Stone Guardian'));
+
+    alice.client('playCard', { cardIndex: 0 }); // Phoenix: plný stůl, odmítnuto
+    alice.client('playCard', { cardIndex: 0, target: { kind: 'hero', owner: 'opponent' } }); // Phoenix znovu, s cílem
+    alice.client('playCard', { cardIndex: 1 }); // Counterspell: tajná karta
+    alice.client('chatMessage', { message: 'gl hf' });
+    alice.client('endTurn');
+    bob.client('endTurn');
+    alice.client('endTurn');
+    bob.client('resync', { lastEventSeq: 0 });
+    await sleep(10);
+
+    assert.ok(checked.length >= 5);
+    // Jména Aliciných skrytých karet nejsou nikde, ani v combat logu a notifikacích
+    const text = JSON.stringify(checked);
+    for (const item of [...marked, ...game().players[0].deck]) {
+        const visible = game().players.some(player => player.field.some(unit => unit.name === item.name));
+        if (!visible && !bobNames.has(item.name)) assert.ok(!text.includes(`"${item.name}"`) && !text.includes(`>${item.name}<`), `Bob vidí ${item.name}`);
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Omezení odpovědí a listenery socketu
+
+test('resync je omezený: nejvýš jedna odpověď za interval, další žádosti se sloučí do jedné', async t => {
+    const { manager, sockets: [alice], game } = await startPvPGame(t);
+    manager.replyInterval = 50;
+    alice.client('endTurn');
+    const head = game().eventLog.head;
+    const before = alice.of('gameState').length;
+    for (let i = 0; i < 500; i++) alice.client('resync', { lastEventSeq: i % 3 });
+    alice.client('resync', { lastEventSeq: 2 });
+    assert.equal(alice.of('gameState').length - before, 1, 'hned jen jedna odpověď');
+    await sleep(100);
+    const replies = alice.of('gameState').slice(before);
+    assert.equal(replies.length, 2, 'zbytek sloučený do jedné odpovědi');
+    // Sloučená odpověď odpovídá poslední žádosti
+    assert.deepEqual(replies[1].events.map(event => event.seq), Array.from({ length: head - 2 }, (_, i) => i + 3));
+    // Po intervalu (od poslední odpovědi) se zase odpovídá hned
+    await sleep(80);
+    alice.client('resync', { lastEventSeq: head });
+    assert.equal(alice.of('gameState').length - before, 3);
+});
+
+test('Socket poslouchá jen svou aktuální hru; po konci hry o listenery přijde', async t => {
+    const { manager, database } = createManager(t);
+    void database;
+    const socket = createSocket('human');
+    const GAME_EVENTS = ['playCard', 'attack', 'useHeroAbility', 'endTurn', 'surrender', 'resync', 'disconnect', 'chatMessage'];
+    const counts = () => GAME_EVENTS.map(event => socket.listenerCount(event));
+
+    const first = await manager.createAIGame(socket, 'easy');
+    t.after(() => manager.removeGame(first));
+    assert.deepEqual(counts(), GAME_EVENTS.map(() => 1));
+    socket.client('surrender');
+    await waitFor(() => socket.of('gameState').at(-1).gameOver, 'hra neskončila');
+
+    // Během pěti sekund po konci se socket naváže na novou hru (třeba po obnovení spojení)
+    manager.playerGameMap.delete(socket.id);
+    const second = await manager.createAIGame(socket, 'easy');
+    t.after(() => manager.removeGame(second));
+    assert.deepEqual(counts(), GAME_EVENTS.map(() => 1), 'staré listenery jsou pryč');
+    const before = socket.of('gameState').length;
+    socket.client('resync', { lastEventSeq: 0 });
+    const replies = socket.of('gameState').slice(before);
+    assert.deepEqual(replies.map(view => view.gameId), [second]);
+
+    // Úklid staré hry novou hru nerozbije
+    manager.removeGame(first);
+    assert.deepEqual(counts(), GAME_EVENTS.map(() => 1));
+    assert.equal(manager.playerGameMap.get(socket.id), second);
+
+    // Po úklidu hry socket nic z ní neposlouchá
+    manager.removeGame(second);
+    assert.deepEqual(counts(), GAME_EVENTS.map(() => 0));
+    assert.equal(manager.playerGameMap.has(socket.id), false);
+});
+
+test('Po obnovení spojení starý socket hru neovládá', async t => {
+    const { manager, sockets: [alice, bob], game } = await startPvPGame(t);
+    manager.replyInterval = 0;
+    manager.RECONNECT_TIMEOUT = 30;
+    bob.client('disconnect');
+    const back = createSocket('bob');
+    assert.equal(await manager.handleReconnect(back, 'bob', 0), true);
+    assert.equal(bob.listenerCount('endTurn'), 0);
+    assert.equal(back.listenerCount('endTurn'), 1);
+    alice.client('endTurn');
+    const head = game().eventLog.head;
+    bob.client('endTurn');
+    assert.equal(game().eventLog.head, head, 'starý socket tah neukončil');
+    back.client('endTurn');
+    assert.ok(game().eventLog.head > head);
 });

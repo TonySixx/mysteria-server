@@ -761,7 +761,8 @@ function handleUnitDamage(unit, damage, opponent, playerIndex, newState,ingoreDi
                 if (unit && unit.gainAttackOnDeath) {
                     if (!E.isDead(newState, unit)) E.triggered(newState, unit, pIndex, 'onUnitDeath');
                     unit.attack += 1;
-                    E.statsChanged(newState, unit, pIndex, unit.attack - 1, unit.health, unit.maxHealth, self);
+                    // Zdrojem je jednotka, která na smrt reaguje, ne ta, která umřela
+                    E.statsChanged(newState, unit, pIndex, unit.attack - 1, unit.health, unit.maxHealth, newState.eventLog && E.unitEntity(unit, pIndex));
                     addCombatLogMessage(newState, `<span class="${pIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">${unit.name}</span> gained <span class="attack">+1 attack</span>`);
                 }
             });
@@ -2527,8 +2528,14 @@ function handleUnitEffects(card, player, opponent, state, playerIndex, summonEve
 // rovnou promítne do události unitSummoned a jednotka se bez něj objeví.
 // Zisk klíčového slova a změny statistik jsou viditelný efekt.
 function recordSelfChanges(state, card, owner, before, summonEvent, announce, source) {
-    if (E.isDead(state, card) || E.ownerOf(state, card) === -1) return;
     const summoned = summonEvent && summonEvent.unit && summonEvent.unit.data;
+    // Kletba a slepota jsou vlastnosti jednotky nastavené při vyložení, ne viditelný
+    // efekt: patří rovnou do unitSummoned
+    if (summoned && summoned.instanceId === card.instanceId) {
+        summoned.isCursed = Boolean(card.isCursed);
+        summoned.isBlind = Boolean(card.isBlind);
+    }
+    if (E.isDead(state, card) || E.ownerOf(state, card) === -1) return;
     const flags = { taunt: 'hasTaunt', divineShield: 'hasDivineShield', frozen: 'frozen' };
     for (const keyword of Object.keys(flags)) {
         const has = Boolean(card[flags[keyword]]);
@@ -2723,10 +2730,14 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
         // Po úspěšném seslání kouzla aplikujeme efekt Spirit Healera
         if (spiritHealers.length > 0) {
             var healAmount = 2 * spiritHealers.length;
-            var heroBefore = player.hero.health;
-            spiritHealers.forEach(healer => E.triggered(newState, healer, playerIndex, 'onSpellCast'));
-            player.hero.health = Math.min(30, player.hero.health + healAmount);
-            E.heroHealed(newState, playerIndex, heroBefore, newState.eventLog && E.unitEntity(spiritHealers[0], playerIndex));
+            // Každý Spirit Healer léčí zvlášť, aby událost nesla svůj zdroj
+            // (výsledek je stejný jako jedno léčení o součet, strop 30 platí v obou případech)
+            spiritHealers.forEach(healer => {
+                const heroBefore = player.hero.health;
+                player.hero.health = Math.min(30, player.hero.health + 2);
+                E.triggered(newState, healer, playerIndex, 'onSpellCast');
+                E.heroHealed(newState, playerIndex, heroBefore, newState.eventLog && E.unitEntity(healer, playerIndex));
+            });
 
             addCombatLogMessage(newState, `<span class="${playerIndex === 0 ? 'player-name' : 'enemy-name'}">${player.username}'s</span> <span class="spell-name">Spirit Healer</span> restored <span class="heal">${healAmount} health</span>`);
         }

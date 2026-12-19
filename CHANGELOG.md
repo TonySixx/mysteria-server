@@ -1,5 +1,21 @@
 # Changelog
 
+## [2026-12-19] Kontrola požadavků klienta a zpřesnění událostí
+### Opraveno
+- Server kontroluje každý údaj, který klient pošle (indexy karet a jednotek, cíl, `lastEventSeq`): přijme jen celé číslo v rozsahu nebo přesně popsaný cíl. Dřív šlo poslat třeba `'length'` nebo `'__proto__'`, takže útok „nikým“ spustil soupeřovu tajnou kartu nebo zapsal hodnoty do sdílených objektů serveru
+- Odmítnutý tah (neplatný údaj, nedostatek many, plný stůl, zmražená jednotka, cizí tah …) nic nezmění, nevytvoří žádnou událost a odpověď dostane jen ten, kdo ho poslal. Soupeř už nedostane stav ani animaci karty, kterou hráč nesměl zahrát (dřív tak viděl i kartu z jeho ruky)
+- Stará animace zahrané tajné karty už neobsahuje `instanceId`
+- Odpovědi na `resync` a na odmítnuté tahy jsou omezené na jednu za 250 ms na hráče; další žádosti se sloučí do jedné. Zahlcení serveru žádostmi už nezpomalí hru ani nezahltí soupeře
+- Socket ovládá vždy jen jednu hru: při nové hře nebo po skončení staré se odeberou staré listenery a starý socket po obnovení spojení už hru neovládá
+- Útok a schopnost hrdiny po konci hry server tiše ignoruje
+
+### Změněno
+- Události: buff Blood Cultist a Soul Harvester má za zdroj reagující jednotku; dva Spirit Healeři léčí každý zvlášť; druhý zásah prokleté jednotky (Cursed Warrior) má vlastní spouštěč `curse` a nepřipíše se ke zmražení od Frost Giant. Výsledky hry jsou stejné jako dřív
+- Karta jednotky v událostech nese i `isCursed` a `isBlind`
+- AI při plánování nevytváří `instanceId` pro odhadované karty soupeře
+- `docs/PROTOCOL.md` popisuje kontrolu požadavků, odmítnuté tahy, omezení odpovědí, pořadí plošných kouzel a výjimku Hand of Fate v prvním tahu
+- Testy: neplatné požadavky všech druhů, skryté informace ve všech polích stavu, zahlcení žádostmi, listenery po konci hry a obnovení spojení, skládání stavu i s použitou schopností, přetížením manou, tahem hráče a koncem hry
+
 ## [2026-12-19] Události pro klienta 2.0 a vzdání hry
 ### Přidáno
 - S každým stavem hry server posílá seřazený seznam událostí: zahrání karty, vyvolání jednotky, útok, zásah, léčení, smrt, spuštění schopnosti, tajné karty, lízání, změny many a další, v přesném pořadí, jak je engine vyhodnotil. Nový klient podle nich vykresluje každou akci přímo na stole

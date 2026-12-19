@@ -1,24 +1,29 @@
 // Události pro klienta 2.0: pořadí, výsledné hodnoty, skryté informace a identita karet
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { EventLog } = require('../game/events');
+const { EventLog, SIDES } = require('../game/events');
 const { createPlayerView } = require('../game/playerView');
 const { playCardCommon, startNextTurn, useHeroAbility } = require('../game/gameLogic');
 const { attack } = require('../game/combatLogic');
 const { withRandom } = require('../game/engineUtils');
 const { snapshotCatalog } = require('../game/ai/catalog');
-const { createRandom, getActions, toMove, cloneState, applyAction } = require('../game/ai/simulator');
+const { createRandom, getActions, toMove, cloneState, applyAction, createWorld } = require('../game/ai/simulator');
 const { createGame, createPlannerPlayer } = require('../scripts/arena-lib');
 const { DIFFICULTIES } = require('../game/ai/difficulties');
 const { HEROES } = require('../game/ai/heroes');
 const { createCoin, createHandOfFate } = require('../game/cardFactory');
-const { card, cards, createState } = require('./helpers');
+const { card, cards, createState, createKnowledge, assertHiddenCardsBare } = require('./helpers');
 
 const heroKeys = Object.keys(HEROES);
 
 // ---------------------------------------------------------------------------
 // Klient, který zná jen události: z předchozího stavu a událostí musí dojít
 // přesně ke stavu, který mu server pošle.
+//
+// Jen ze snímku stavu (události pro ně nejsou, viz docs/PROTOCOL.md 5.5):
+// připravenost jednotek k útoku (canAttack, hasAttacked) a cena Ancient Colossus
+// v ruce. Model je proto po každé dávce převezme ze stavu, ale nejdřív ověří,
+// že je stav opravdu nese.
 
 const unitOf = data => ({
     instanceId: data.instanceId,
@@ -28,15 +33,23 @@ const unitOf = data => ({
     maxHealth: data.maxHealth,
     hasTaunt: Boolean(data.hasTaunt),
     hasDivineShield: Boolean(data.hasDivineShield),
-    frozen: Boolean(data.frozen)
+    frozen: Boolean(data.frozen),
+    isCursed: Boolean(data.isCursed),
+    isBlind: Boolean(data.isBlind)
 });
 
-function sideFromView(side, deck) {
+// Karta v ruce: vlastník zná obsah a cenu, soupeř jen identitu
+const handCardOf = (data, own) => (own ? { instanceId: data.instanceId, name: data.name, type: data.type, manaCost: data.manaCost } : { instanceId: data.instanceId });
+
+function sideFromView(side, deck, own) {
     return {
         health: side.hero.health,
+        hasUsedAbility: Boolean(side.hero.hasUsedAbility),
         mana: side.mana,
         maxMana: side.maxMana,
-        hand: side.hand.map(item => item.instanceId),
+        overloaded: side.overloadedMana,
+        bonusMana: side.nextTurnExtraMana,
+        hand: side.hand.map(item => handCardOf(item, own)),
         deck,
         field: side.field.map(unitOf),
         secrets: side.secrets.map(item => item.instanceId)
@@ -44,8 +57,9 @@ function sideFromView(side, deck) {
 }
 
 const modelFromView = view => ({
-    self: sideFromView(view.player, view.player.deck),
-    opponent: sideFromView(view.opponent, view.opponent.deckSize),
+    self: sideFromView(view.player, view.player.deck, true),
+    opponent: sideFromView(view.opponent, view.opponent.deckSize, false),
+    currentPlayer: view.currentPlayer === view.playerIndex ? 'self' : 'opponent',
     gameOver: view.gameOver
 });
 
@@ -64,16 +78,21 @@ function applyEvent(model, event) {
         assert.notEqual(index, -1, `${where}: jednotka ${ref.instanceId} není na straně ${ref.owner}`);
         return field.splice(index, 1)[0];
     };
+    const handIndexOf = (side, instanceId) => model[side].hand.findIndex(item => item.instanceId === instanceId);
     const removeFromHand = (side, instanceId, handIndex) => {
-        const hand = model[side].hand;
-        const index = hand.indexOf(instanceId);
+        const index = handIndexOf(side, instanceId);
         assert.notEqual(index, -1, `${where}: karta ${instanceId} není v ruce ${side}`);
         if (handIndex !== undefined && handIndex !== null) assert.equal(index, handIndex, `${where}: handIndex`);
-        hand.splice(index, 1);
+        model[side].hand.splice(index, 1);
     };
-    const insertIntoHand = (side, instanceId, handIndex) => {
+    // Vlastní karta musí přijít celá, soupeřova jako rub
+    const handCard = (side, data) => {
+        if (side === 'self') assert.ok(!data.hidden && data.name, `${where}: vlastní karta bez obsahu`);
+        return handCardOf(data, side === 'self');
+    };
+    const insertIntoHand = (side, data, handIndex) => {
         assert.ok(handIndex >= 0 && handIndex <= model[side].hand.length, `${where}: handIndex ${handIndex}`);
-        model[side].hand.splice(handIndex, 0, instanceId);
+        model[side].hand.splice(handIndex, 0, handCard(side, data));
     };
     const setHealth = (ref, health) => {
         if (ref.kind === 'hero') model[ref.owner].health = health;
@@ -81,12 +100,31 @@ function applyEvent(model, event) {
     };
 
     switch (event.type) {
+        case 'turnStarted':
+            // Na začátku tahu se obnoví schopnosti obou hrdinů a hráč na tahu
+            // spotřebuje naplánované přetížení i bonusovou manu
+            model.currentPlayer = event.player;
+            model.self.hasUsedAbility = false;
+            model.opponent.hasUsedAbility = false;
+            model[event.player].overloaded = 0;
+            model[event.player].bonusMana = 0;
+            break;
+        case 'heroAbilityUsed':
+            model[event.player].hasUsedAbility = true;
+            break;
         case 'manaChanged':
             model[event.player].mana = event.mana;
             model[event.player].maxMana = event.maxMana;
+            model[event.player].overloaded = event.overloaded;
+            break;
+        case 'overloadScheduled':
+            model[event.player].overloaded = event.total;
+            break;
+        case 'bonusManaScheduled':
+            model[event.player].bonusMana = event.total;
             break;
         case 'cardDrawn':
-            insertIntoHand(event.player, event.card.instanceId, event.handIndex);
+            insertIntoHand(event.player, event.card, event.handIndex);
             model[event.player].deck = event.deckSize;
             break;
         case 'cardBurned':
@@ -145,30 +183,29 @@ function applyEvent(model, event) {
         }
         case 'unitReturnedToHand':
             removeUnit(event.unit);
-            insertIntoHand(event.player, event.card.instanceId, event.handIndex);
+            insertIntoHand(event.player, event.card, event.handIndex);
             break;
         case 'cardAddedToHand':
-            insertIntoHand(event.player, event.card.instanceId, event.handIndex);
+            insertIntoHand(event.player, event.card, event.handIndex);
             break;
         case 'cardDiscarded':
         case 'cardRemovedFromHand':
             removeFromHand(event.player, event.card.instanceId);
             break;
         case 'cardTransformed': {
-            const hand = model[event.player].hand;
-            const index = hand.indexOf(event.from.instanceId);
+            const index = handIndexOf(event.player, event.from.instanceId);
             assert.equal(index, event.handIndex, `${where}: handIndex`);
-            hand[index] = event.to.instanceId;
+            model[event.player].hand[index] = handCard(event.player, event.to);
             break;
         }
         case 'cardStolen':
             removeFromHand(event.from, event.card.instanceId);
-            if (!event.burned) insertIntoHand(event.to, event.card.instanceId, event.handIndex);
+            if (!event.burned) insertIntoHand(event.to, event.card, event.handIndex);
             break;
         case 'handRedrawn':
             for (const returned of event.returned) removeFromHand(event.player, returned.instanceId);
-            assert.deepEqual(model[event.player].hand, event.kept, `${where}: kept`);
-            model[event.player].hand.push(...event.drawn.map(item => item.instanceId));
+            assert.deepEqual(model[event.player].hand.map(item => item.instanceId), event.kept, `${where}: kept`);
+            model[event.player].hand.push(...event.drawn.map(item => handCard(event.player, item)));
             model[event.player].deck = event.deckSize;
             break;
         case 'heroHealthSwapped':
@@ -177,33 +214,49 @@ function applyEvent(model, event) {
         case 'gameOver':
             model.gameOver = true;
             break;
-        case 'gameStarted': case 'turnStarted': case 'turnEnded': case 'fatigue':
-        case 'overloadScheduled': case 'bonusManaScheduled': case 'attackDeclared': case 'attackCancelled':
-        case 'attackMissed': case 'triggered': case 'spellCast': case 'spellCountered': case 'heroAbilityUsed':
+        case 'gameStarted': case 'turnEnded': case 'fatigue': case 'attackDeclared': case 'attackCancelled':
+        case 'attackMissed': case 'triggered': case 'spellCast': case 'spellCountered':
             break;
         default:
             assert.fail(`${where}: neznámý typ události`);
     }
 }
 
+const SIDE_KEYS = ['health', 'hasUsedAbility', 'mana', 'maxMana', 'overloaded', 'bonusMana', 'deck', 'hand', 'field', 'secrets'];
+
 function assertModelMatches(model, view, context) {
     const expected = modelFromView(view);
+    // Jen ze stavu: cena Ancient Colossus v ruce klesá s každou smrtí bez události
+    model.self.hand.forEach((item, index) => {
+        const actual = expected.self.hand[index];
+        if (item.name === 'Ancient Colossus' && actual && actual.instanceId === item.instanceId) {
+            assert.equal(typeof actual.manaCost, 'number', `${context}: cena Colossu ve stavu`);
+            item.manaCost = actual.manaCost;
+        }
+    });
     for (const side of ['self', 'opponent']) {
-        for (const key of ['health', 'mana', 'maxMana', 'deck', 'hand', 'field', 'secrets']) {
+        for (const key of SIDE_KEYS) {
             assert.deepEqual(model[side][key], expected[side][key], `${context}: ${side}.${key}`);
         }
     }
+    assert.equal(model.currentPlayer, expected.currentPlayer, `${context}: currentPlayer`);
+    assert.equal(model.gameOver, expected.gameOver, `${context}: gameOver`);
+    // Jen ze stavu: připravenost k útoku nese každá jednotka na obou stranách
+    for (const unit of [...view.player.field, ...view.opponent.field]) {
+        assert.equal(typeof unit.canAttack, 'boolean', `${context}: ${unit.name}.canAttack`);
+        assert.equal(typeof unit.hasAttacked, 'boolean', `${context}: ${unit.name}.hasAttacked`);
+    }
 }
 
-// Rub karty nesmí nést nic kromě instanceId a typu
-function assertHiddenCardsAreBare(value, context) {
+// Rub karty v události nesmí nést nic kromě instanceId a typu
+function assertHiddenMarkersAreBare(value, context) {
     if (value === null || typeof value !== 'object') return;
-    if (Array.isArray(value)) return value.forEach(item => assertHiddenCardsAreBare(item, context));
+    if (Array.isArray(value)) return value.forEach(item => assertHiddenMarkersAreBare(item, context));
     if (value.hidden === true) {
         for (const key of Object.keys(value)) assert.ok(['instanceId', 'hidden', 'type'].includes(key), `${context}: rub karty nese ${key}`);
         return;
     }
-    Object.values(value).forEach(item => assertHiddenCardsAreBare(item, context));
+    Object.values(value).forEach(item => assertHiddenMarkersAreBare(item, context));
 }
 
 // Každé instanceId ve hře patří právě jedné kartě
@@ -221,22 +274,47 @@ function assertUniqueIds(game, context) {
     }
 }
 
+// Konec hry zapisuje GameManager (handleGameEnd); testy bez něj ho napodobí
+function recordGameOver(game) {
+    if (!game.gameOver || game.eventLog.entries.some(event => event.type === 'gameOver')) return;
+    const draw = game.winner === 'draw';
+    game.eventLog.push('gameOver', { winner: SIDES[draw ? 0 : game.winner], reason: 'heroDefeated', surrenderedBy: null, ...(draw ? { draw: true } : {}) });
+}
+
 // Server po každé akci: oba hráči dostanou nové události a stav
 function deliver(game, clients, context) {
+    recordGameOver(game);
     for (const viewer of [0, 1]) {
         const client = clients[viewer];
         const events = game.eventLog.take(viewer);
         const view = createPlayerView(game, viewer);
+        // Nic, co hráč vědět nemá, ani v událostech, ani ve stavu
+        client.knowledge.learnFromEvents(events);
+        const hidden = client.knowledge.hiddenCards(game);
+        assertHiddenCardsBare(events, hidden, `${context} (hráč ${viewer}, události)`);
+        assertHiddenCardsBare(JSON.parse(JSON.stringify(view)), hidden, `${context} (hráč ${viewer}, stav)`);
         for (const event of events) {
             assert.equal(event.seq, client.lastSeq + 1, `${context}: seq navazuje`);
             client.lastSeq = event.seq;
-            assertHiddenCardsAreBare(event, `${context} #${event.seq} ${event.type}`);
+            assertHiddenMarkersAreBare(event, `${context} #${event.seq} ${event.type}`);
             client.onEvent?.(event, viewer);
             applyEvent(client.model, event);
         }
         assert.equal(view.eventSeq, client.lastSeq, `${context}: eventSeq`);
         assertModelMatches(client.model, view, `${context} (hráč ${viewer})`);
+        client.knowledge.learnFromState(game);
     }
+}
+
+// Klienti, kteří znají stav na začátku a dál jen události
+function connectClients(game) {
+    return [0, 1].map(viewer => {
+        const view = createPlayerView(game, viewer);
+        game.eventLog.take(viewer);
+        const knowledge = createKnowledge(viewer);
+        knowledge.learnFromState(game);
+        return { model: modelFromView(view), lastSeq: view.eventSeq, knowledge };
+    });
 }
 
 function startRecordedGame(sides) {
@@ -244,12 +322,7 @@ function startRecordedGame(sides) {
     game.turnNumber = 1;
     game.eventLog = new EventLog();
     game.eventLog.push('gameStarted', {});
-    const clients = [0, 1].map(viewer => {
-        const view = createPlayerView(game, viewer);
-        game.eventLog.take(viewer);
-        return { model: modelFromView(view), lastSeq: view.eventSeq };
-    });
-    return { game, clients };
+    return { game, clients: connectClients(game) };
 }
 
 function randomDeck(random, hero) {
@@ -330,7 +403,8 @@ test('Z událostí jde přesně složit stav, který server posílá (náhodné 
     // Kontrola, že test opravdu prošel většinu událostí
     for (const type of ['cardDrawn', 'cardBurned', 'unitSummoned', 'spellCast', 'secretSet', 'secretTriggered', 'damage', 'heal',
         'statsChanged', 'keywordGained', 'keywordLost', 'divineShieldBroken', 'unitDied', 'controlChanged', 'unitTransformed',
-        'cardAddedToHand', 'cardsShuffledIntoDeck', 'handRedrawn', 'cardTransformed', 'triggered', 'attackDeclared', 'fatigue']) {
+        'cardAddedToHand', 'cardsShuffledIntoDeck', 'handRedrawn', 'cardTransformed', 'triggered', 'attackDeclared', 'fatigue',
+        'heroAbilityUsed', 'overloadScheduled', 'bonusManaScheduled', 'cardStolen', 'gameOver']) {
         assert.ok(types.has(type), `žádná událost ${type}`);
     }
 });
@@ -360,7 +434,7 @@ const types = events => events.map(event => event.type);
 const view = (state, viewer = 0) => state.eventLog.since(0, viewer);
 const unitIds = units => units.map(unit => unit.instanceId);
 
-test('Plošné kouzlo: všechny zásahy, pak smrti, a divine shield se jen rozbije', () => {
+test('Plošné kouzlo: zásahy a smrti se střídají po jednotkách, divine shield se jen rozbije', () => {
     const state = recorded(createState(
         { hand: ['Arcane Explosion'] },
         { field: ['Divine Squire', 'Death Prophet', 'Arcane Wisp', 'Stone Guardian'] }
@@ -368,7 +442,15 @@ test('Plošné kouzlo: všechny zásahy, pak smrti, a divine shield se jen rozbi
     const [squire, prophet, wisp, guardian] = state.players[1].field;
     const after = withRandom(createRandom(3), () => playCardCommon(state, 0, 0, null));
     const events = view(after);
-    assert.deepEqual(types(events).slice(0, 4), ['cardPlayed', 'manaChanged', 'spellCast', 'divineShieldBroken']);
+    // Jednotka po jednotce: zásah, případná smrt a její schopnost, pak další zásah
+    // (smrti se neodkládají na konec kouzla), viz docs/PROTOCOL.md 5.3
+    assert.deepEqual(types(events), [
+        'cardPlayed', 'manaChanged', 'spellCast',
+        'divineShieldBroken',
+        'damage', 'unitDied', 'triggered', 'cardDrawn',
+        'damage', 'unitDied', 'triggered', 'cardAddedToHand',
+        'damage'
+    ]);
 
     const cast = events.find(event => event.type === 'spellCast');
     assert.equal(cast.card.name, 'Arcane Explosion');
@@ -411,13 +493,32 @@ test('Útok: oba zásahy jsou ohlášené před smrtmi a smrt nese důvod', () =
     assert.ok(events.slice(3).every(event => event.cause === 'damage' && event.card.name));
 });
 
-test('Prokletá jednotka dostane druhý zásah jako samostatnou událost', () => {
+test('Prokletá jednotka dostane druhý zásah jako samostatnou událost s vlastním spouštěčem', () => {
     const state = recorded(createState({ field: ['Arcane Familiar'] }, { field: ['Cursed Warrior'] }));
-    state.players[1].field[0].isCursed = true;
+    const [cursed] = state.players[1].field;
+    cursed.isCursed = true;
     const events = view(attack(0, 0, false)(state));
-    assert.deepEqual(types(events), ['attackDeclared', 'damage', 'damage', 'unitDied', 'damage']);
+    assert.deepEqual(types(events), ['attackDeclared', 'damage', 'damage', 'unitDied', 'triggered', 'damage']);
     assert.deepEqual([events[1].amount, events[1].health], [1, 2]);
-    assert.deepEqual([events[4].amount, events[4].health, events[4].cursed, events[4].target.owner], [1, 1, true, 'opponent']);
+    const self = { kind: 'unit', instanceId: cursed.instanceId, owner: 'opponent' };
+    assert.deepEqual([events[4].name, events[4].trigger, events[4].source, events[4].targets], ['Cursed Warrior', 'curse', self, [self]]);
+    assert.deepEqual([events[5].amount, events[5].health, events[5].cursed, events[5].target, events[5].source], [1, 1, true, self, self]);
+});
+
+test('Druhý zásah kletby se nepřipíše ke spouštěči útočníka', () => {
+    const state = recorded(createState({ field: ['Shadow Priest'], health: 20 }, { field: ['Cursed Warrior'] }));
+    const [priest] = state.players[0].field;
+    const [cursed] = state.players[1].field;
+    cursed.isCursed = true;
+    cursed.health = cursed.maxHealth = 20;
+    const events = view(attack(0, 0, false)(state));
+    const priestTrigger = events.find(event => event.type === 'triggered' && event.name === 'Shadow Priest');
+    assert.deepEqual(priestTrigger.targets, [{ kind: 'hero', owner: 'self' }]);
+    const curse = events.find(event => event.type === 'triggered' && event.trigger === 'curse');
+    assert.ok(events.indexOf(curse) > events.indexOf(priestTrigger));
+    assert.deepEqual(curse.targets, [{ kind: 'unit', instanceId: cursed.instanceId, owner: 'opponent' }]);
+    const hits = events.filter(event => event.type === 'damage' && event.target.instanceId === cursed.instanceId);
+    assert.deepEqual(hits.map(event => [event.source.instanceId, Boolean(event.cursed)]), [[priest.instanceId, false], [cursed.instanceId, true]]);
 });
 
 test('Divine shield při útoku: rozbije se a jednotka nic neztratí', () => {
@@ -644,4 +745,93 @@ test('Zprávy pro klienta jsou čistá data bez HTML', () => {
     const text = JSON.stringify(view(game, 1));
     assert.ok(!text.includes('<'), text);
     assert.ok(!text.includes('img'), text);
+});
+
+test('Odmítnutý tah v prvním kole přesto promění Hand of Fate (jediná výjimka)', () => {
+    // Engine mění Hand of Fate dřív, než zkontroluje místo na stole (stejně jako na master)
+    const state = recorded(createState({ hand: ['Tiny Protector'], field: Array(7).fill('Stone Guardian'), mana: 1 }, {}));
+    state.players[0].hand.push(createHandOfFate());
+    const [protector, handOfFate] = state.players[0].hand;
+    const after = playCardCommon(state, 0, 0, null, 0);
+    assert.equal(after.notification.message, 'No space on the field!');
+    assert.equal(after.players[0].hand[0], protector);
+    // Proměna je veřejná jako dřív v combat logu (Hand of Fate má na začátku každý)
+    for (const viewer of [0, 1]) {
+        const events = view(after, viewer);
+        assert.deepEqual(types(events), ['cardTransformed']);
+        assert.deepEqual([events[0].from.instanceId, events[0].from.name, events[0].to.name], [handOfFate.instanceId, 'Hand of Fate', 'Fate Token']);
+    }
+});
+
+test('Blood Cultist: +1 útok má za zdroj sebe, ne umírající jednotku', () => {
+    const state = recorded(createState({ hand: ['Arcane Explosion'] }, { field: ['Death Prophet', 'Blood Cultist'] }));
+    const [prophet, cultist] = state.players[1].field;
+    cultist.gainAttackOnDeath = true;
+    const events = view(withRandom(createRandom(1), () => playCardCommon(state, 0, 0, null)));
+    const cultistRef = { kind: 'unit', instanceId: cultist.instanceId, owner: 'opponent' };
+    const buff = events.find(event => event.type === 'statsChanged');
+    assert.deepEqual([buff.unit, buff.source, buff.attackDelta], [cultistRef, cultistRef, 1]);
+    const prophetTrigger = events.find(event => event.type === 'triggered' && event.name === 'Death Prophet');
+    assert.equal(prophetTrigger.source.instanceId, prophet.instanceId);
+    assert.deepEqual(prophetTrigger.targets, []);
+    const cultistTrigger = events.find(event => event.type === 'triggered' && event.name === 'Blood Cultist');
+    assert.deepEqual([cultistTrigger.trigger, cultistTrigger.targets], ['onUnitDeath', [cultistRef]]);
+});
+
+test('Dva Spirit Healeři: každý léčí zvlášť a výsledek je stejný jako dřív', () => {
+    for (const health of [10, 27, 30]) {
+        const state = recorded(createState({ hand: ['Fireball'], field: ['Spirit Healer', 'Spirit Healer'], health }, {}));
+        const healers = state.players[0].field.map(unit => unit.instanceId);
+        const after = withRandom(createRandom(1), () => playCardCommon(state, 0, 0, null));
+        assert.equal(after.players[0].hero.health, Math.min(30, health + 4));
+        const events = view(after).slice(4);
+        const expected = [];
+        let current = health;
+        for (const healer of healers) {
+            expected.push(['triggered', healer]);
+            const next = Math.min(30, current + 2);
+            if (next > current) expected.push(['heal', healer, next - current, next]);
+            current = next;
+        }
+        assert.deepEqual(events.map(event => event.type === 'heal'
+            ? [event.type, event.source.instanceId, event.amount, event.health]
+            : [event.type, event.source.instanceId]), expected, `zdraví ${health}`);
+        for (const trigger of events.filter(event => event.type === 'triggered')) {
+            assert.deepEqual(trigger.targets, health < 30 ? [{ kind: 'hero', owner: 'self' }] : []);
+        }
+    }
+});
+
+test('Kletba a slepota jsou vidět už v unitSummoned', () => {
+    const state = recorded(createState({ hand: ['Cursed Warrior', 'Blind Assassin'] }, {}));
+    let game = playCardCommon(state, 0, 0, null, 0);
+    game = playCardCommon(game, 0, 0, null, 1);
+    const summoned = view(game, 1).filter(event => event.type === 'unitSummoned').map(event => event.unit);
+    assert.deepEqual(summoned.map(unit => [unit.name, unit.isCursed, unit.isBlind]), [['Cursed Warrior', true, false], ['Blind Assassin', false, true]]);
+    assert.deepEqual(game.players[0].field.map(unit => [Boolean(unit.isCursed), Boolean(unit.isBlind)]), [[true, false], [false, true]]);
+});
+
+test('Vrácení dočasně ovládané jednotky na plný stůl ohlásí unitRemoved', () => {
+    const state = recorded(createState({ field: Array(7).fill('Stone Guardian') }, { field: ['Earth Golem'] }));
+    state.currentPlayer = 1;
+    const [golem] = state.players[1].field;
+    Object.assign(golem, { temporaryOwnerChange: true, originalOwner: 0, turnsUntilReturn: 1 });
+    const clients = connectClients(state);
+    const game = startNextTurn(state, 0);
+    const removed = game.eventLog.since(0, 0).find(event => event.type === 'unitRemoved');
+    assert.deepEqual([removed.unit, removed.reason, removed.card.name], [{ kind: 'unit', instanceId: golem.instanceId, owner: 'opponent' }, 'noSpaceToReturn', 'Earth Golem']);
+    assert.equal(game.players[1].field.length, 0);
+    // Klient z událostí dojde ke stejnému stavu
+    deliver(game, clients, 'unitRemoved');
+});
+
+test('AI si domyšlené soupeřovy karty vytváří bez instanceId', () => {
+    const state = createState({ hand: ['Fireball', 'Earth Golem'] }, { hand: ['Phoenix', 'Zoxus'], secrets: ['Counterspell'] });
+    const world = createWorld(state, 0, snapshotCatalog, createRandom(1));
+    const imagined = world.players[1];
+    assert.ok([...imagined.hand, ...imagined.deck, ...imagined.secrets].every(item => item.instanceId === null));
+    // Vlastní karty jsou kopie skutečných, se stejnou identitou
+    assert.deepEqual(world.players[0].hand.map(item => item.instanceId), state.players[0].hand.map(item => item.instanceId));
+    // Mimo simulaci vznikají karty zase s identitou
+    assert.match(card('Phoenix').instanceId, /^[A-Za-z0-9_-]{12}$/);
 });

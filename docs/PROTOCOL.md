@@ -67,7 +67,9 @@ build its log from events instead.
 Every card object the server creates — deck cards, tokens (The Coin, Fate Token,
 Phoenix Hatchling, Duck, Mirror Image, Recruit, Spirit, Ambusher, …), copies
 (Mind Copy, Mind Mimic, Echo Warrior) — gets a random, unique, 12-character
-`instanceId` (`[A-Za-z0-9_-]{12}`) when it is created.
+`instanceId` (`[A-Za-z0-9_-]{12}`) when it is created. (Only the guesses the AI
+makes about your hidden cards while it plans get none; they never leave the
+server.)
 
 * It stays the same while the card moves between zones: deck → hand → board →
   death, hand → secret zone, board → other side's board (Mind Control,
@@ -101,10 +103,11 @@ a `controlChanged` it is the new side).
 Events that show a card carry a **card view**:
 
 ```jsonc
-// full view (units also have the six fields after "rarity")
+// full view (units also have the eight fields after "rarity")
 { "instanceId": "s2C2EudYDwi-", "name": "Death Prophet", "type": "unit", "manaCost": 1,
   "effect": "When this minion dies, draw a card", "image": "deathProphet", "rarity": "common",
-  "attack": 2, "health": 1, "maxHealth": 1, "hasTaunt": false, "hasDivineShield": false, "frozen": false }
+  "attack": 2, "health": 1, "maxHealth": 1, "hasTaunt": false, "hasDivineShield": false, "frozen": false,
+  "isCursed": false, "isBlind": false }
 
 // hidden view: the receiver may not know this card
 { "instanceId": "gZA3P5fr2kGb", "hidden": true }
@@ -117,7 +120,10 @@ Events that show a card carry a **card view**:
 
 `type` is `"unit"`, `"spell"` or `"secret"`. `image` is the client asset key
 (same as today). Unit stats in a card view are the values at the moment of the
-event.
+event. `isCursed` (takes double damage, Cursed Warrior) and `isBlind` (misses
+50 % of its hits, Blind Assassin) are set by the unit's own on-play setup; in
+`unitSummoned` they already have their final value and they never change while
+the unit stays on the board.
 
 ---
 
@@ -134,7 +140,7 @@ event.
 | `request_online_players` | – | Lobby | `online_players_update` broadcast |
 | `playCard` | `{ cardIndex, destinationIndex?, target? }` | Your turn | Plays `player.hand[cardIndex]`; units are inserted at board index `destinationIndex` (default: right end). `target` is reserved (section 9) and currently ignored. |
 | `attack` | `{ attackerIndex, targetIndex, isHeroTarget }` | Your turn | Unit `player.field[attackerIndex]` attacks `opponent.field[targetIndex]`, or the enemy hero when `isHeroTarget` is true. |
-| `useHeroAbility` | `{ target? }` or nothing | Your turn | Uses the hero power. `target` is reserved (section 9) and currently ignored. Errors are sent as `error` strings. |
+| `useHeroAbility` | `{ target? }` or nothing | Your turn | Uses the hero power. `target` is reserved (section 9) and currently ignored. Not your turn, ability already used and not enough mana are answered with `error` strings (legacy). |
 | `endTurn` | – | Your turn | Ends the turn |
 | `surrender` | – | Any time during an active game (also in the opponent's turn) | Ends the game, opponent wins (section 7) |
 | `resync` | `{ lastEventSeq?: integer }` | Client detected a gap or wants the current state | `gameState` with the events after `lastEventSeq` (section 6) |
@@ -142,8 +148,53 @@ event.
 
 Indices in `playCard` / `attack` refer to the arrays in the receiver's last
 `gameState` (`player.hand`, `player.field`, `opponent.field`) – not mirrored.
-Invalid requests never crash the server; they are rejected with a `notification`
-in the next `gameState` (or an `error` message, legacy) and produce **no events**.
+
+### 2.1 Request validation
+
+Every field a client sends is checked before the request reaches the rules
+engine (`game/requests.js`). A request with any invalid field is rejected as a
+whole:
+
+| Field | Valid values |
+|---|---|
+| payload of `playCard` / `attack` | a JSON object |
+| `cardIndex` | integer, `0 <= cardIndex < player.hand.length` |
+| `destinationIndex` | missing / `null` (right end), or integer `0 <= destinationIndex <= player.field.length` |
+| `attackerIndex` | integer, `0 <= attackerIndex < player.field.length` |
+| `isHeroTarget` | `true` / `false` (missing or `null` means `false`) |
+| `targetIndex` | when `isHeroTarget` is false: integer, `0 <= targetIndex < opponent.field.length`; when true: missing / `null` or an integer `0..6` (ignored) |
+| `target` | missing / `null`, `{ kind: 'hero', owner }` or `{ kind: 'unit', owner, instanceId }` with exactly these keys, `owner` `'self'` / `'opponent'`, `instanceId` a non-empty string of at most 64 characters |
+| payload of `useHeroAbility` | nothing / `null`, or an object with a valid optional `target` |
+| `lastEventSeq` (`resync`, `attemptReconnect`) | integer; anything else counts as "no sequence" (snapshot only, section 6) |
+
+Strings such as `'__proto__'`, `'length'` or `'0'`, fractions, negative or huge
+numbers, objects and arrays are never valid indices.
+
+### 2.2 Rejected requests
+
+A rejected request – an invalid field, not your turn, a card or unit that is no
+longer there, or a move the rules refuse (not enough mana, full board, frozen
+attacker, Taunt in the way, unit already attacked, …) – changes nothing, records
+**no events**, and is answered **only to the sender**: a `gameState` whose
+`events` are empty (or only events this player had not received yet) and whose
+`notification` carries the reason when there is one. The opponent receives
+nothing, and no legacy `animation` is produced. Exceptions kept from 1.x: `attack`
+and `useHeroAbility` outside your turn, and `useHeroAbility` with the ability
+already used or without mana, are answered with an `error` string instead;
+`endTurn` outside your turn and game actions after the end of the game are
+ignored without an answer.
+
+Answers to rejected requests are rate-limited per player like `resync`: at most
+one every 250 ms, further rejections within that window are merged into one
+answer at its end (with the latest reason). The client therefore always gets an
+answer, at most four per second.
+
+One engine rule makes a refused play visible (existing order, unchanged): while
+your `maxMana` is 1 (your first turn), a `playCard` that you can pay for but that
+is then refused for another reason (full board, a duplicate secret, a spell that
+cannot be cast) still turns your Hand of Fate into a Fate Token. That is a real
+change of the game, so it is recorded as `cardTransformed` and both players
+receive it like any action; the sender's `notification` carries the refusal.
 
 ---
 
@@ -151,7 +202,7 @@ in the next `gameState` (or an `error` message, legacy) and produce **no events*
 
 | Event | Payload | Notes |
 |---|---|---|
-| `gameState` | game state view (section 4) | After every action, at game start and end, and as the answer to `resync`. Carries the new events. |
+| `gameState` | game state view (section 4) | After every action (to both players), at game start and end, as the answer to `resync`, and – only to the sender – as the answer to a rejected request (2.2). Carries the new events. |
 | `joinGameResponse` | PvP: `{ status: 'joined', gameId }` · AI: `{ status: 'joined', gameId, isAIGame: true }` | For AI games it arrives **after** the first `gameState`; buffer it. PvP `gameId` is currently broken (serialises as `{}`, `PARITY.md` B2); use `gameState.gameId`. |
 | `gameStarted` | `gameId` | PvP only |
 | `searchCancelled` | – | |
@@ -213,7 +264,7 @@ Every `gameState` is the complete state as the receiver may see it. Fields marke
   },
   "notification": null,             // legacy: string for this receiver (e.g. "Not enough mana!")
   "combatLogMessages": [],          // legacy: HTML strings, do not render in 2.0
-  "animation": null,                // legacy: single animation of the last action
+  "animation": null,                // legacy: single animation of the last action (never for a rejected one)
   "secretAnimation": undefined      // legacy: present only when a secret fired
 }
 ```
@@ -228,6 +279,13 @@ cheaper; that change has no event).
 
 The opponent's hidden secrets no longer expose the engine `id` (it used to
 identify the card); `id` now equals `instanceId` until the secret is revealed.
+
+The legacy `animation` describes the last action and is sent only with the
+`gameState` that reports it (`null` afterwards). It exists only for an action that
+happened: a refused play, attack or hero power has none (it used to name the card
+the player was not allowed to play). For a played secret its `card` is
+`{ id: 'secret-<time>', name: 'Secret', type: 'secret', manaCost, image: 'secretCard' }`
+without `instanceId`.
 
 ---
 
@@ -251,7 +309,8 @@ Each event is a JSON object:
 ### 5.2 Delivery
 
 * `gameState.events` holds every event the receiver has not been sent yet, in
-  order. It can be empty (e.g. a rejected move that only sets `notification`).
+  order. It can be empty (e.g. the answer to a rejected request, which only the
+  sender receives, section 2.2).
 * `gameState.eventSeq` is the `seq` of the last event already reflected in this
   snapshot. With a contiguous stream it equals the `seq` of the last event in
   `events`.
@@ -273,12 +332,28 @@ Events are in true engine resolution order:
   killed or frozen) ends with `attackCancelled`.
 * A unit ability announces itself with `triggered` (`source` = the unit,
   `trigger` = when) immediately before its effects; the effects carry the same
-  unit as `source`.
-* Simultaneous hits are reported first, deaths after: in combat both hits
-  (`divineShieldBroken` / `damage` for the attacker's hit, then the counter-hit
-  with `counterAttack: true`), then `unitDied` for the defender, then for the
-  attacker, then on-hit / on-kill / on-death triggers. An area spell reports all
-  its hits before the resulting deaths' triggers.
+  unit as `source`. Several units reacting to the same thing trigger one after
+  another, each followed by its own effects (two Spirit Healers: `triggered`,
+  `heal`, `triggered`, `heal`). A unit that reacts to another unit's death
+  (`onUnitDeath`, Blood Cultist / Soul Harvester) is itself the `source` of its
+  buff, not the unit that died.
+* In combat both hits are reported first, deaths after: `divineShieldBroken` /
+  `damage` for the attacker's hit, then the counter-hit with
+  `counterAttack: true`, then `unitDied` for the defender, then for the attacker,
+  then on-hit / on-kill / on-death triggers. The extra hit a cursed unit takes
+  (Cursed Warrior's double damage) is its own cause: `triggered` with
+  `trigger: 'curse'` and `source` = the cursed unit, then a `damage` with
+  `cursed: true` whose `source` is the cursed unit too. It is never counted
+  towards another trigger's `targets` (e.g. Frost Giant's freeze).
+* Area spells and other effects that hit several units resolve **unit by unit**,
+  not all hits first: for each unit in turn its hit (`divineShieldBroken` or
+  `damage`), then – if the hit killed it – its `unitDied`, its on-death
+  `triggered` and that ability's effects, plus reactions of other units to the
+  death; only then the next unit's hit. Example, Arcane Explosion on
+  [Divine Squire, Death Prophet, Arcane Wisp, Stone Guardian]: `spellCast`,
+  `divineShieldBroken` (Squire), `damage` → `unitDied` → `triggered` → `cardDrawn`
+  (Prophet), `damage` → `unitDied` → `triggered` → `cardAddedToHand` (Wisp),
+  `damage` (Guardian). This is the engine's order, unchanged from 1.x.
 * `unitDied` comes when the engine applies the death; that unit's on-death
   ability (`triggered` with `trigger: 'onDeath'`) and its effects follow it. After
   `unitDied` the unit is gone; no later event references it as being on the board.
@@ -304,17 +379,31 @@ events**:
 ### 5.5 Replay guarantee
 
 Starting from the previous snapshot, applying the events in order gives exactly
-the new snapshot for: hero health; `mana`/`maxMana`; the order and `instanceId`s
-of both hands; deck sizes; each board (order, `instanceId`, `attack`, `health`,
-`maxHealth`, taunt, divine shield, frozen); the `instanceId`s of both secret
-zones. `test/events.test.js` checks this after every action of 120 games with
-random decks and random (also invalid) moves, plus 6 full AI-vs-AI games.
+the new snapshot for:
 
-Not covered by events (read them from the snapshot): `hero.hasUsedAbility`,
-`canAttack`/`hasAttacked` of units, `manaCost` changes of hand cards,
-`overloadedMana`/`nextTurnExtraMana` (events `overloadScheduled`/
-`bonusManaScheduled` carry the totals), and `currentPlayer` (use
-`turnStarted.player`).
+* both heroes: `health`, `hasUsedAbility` (set by `heroAbilityUsed`, cleared for
+  **both** players by `turnStarted`);
+* `mana`/`maxMana`; `overloadedMana` (the `overloaded` field of `manaChanged`, the
+  `total` of `overloadScheduled`) and `nextTurnExtraMana` (the `total` of
+  `bonusManaScheduled`); `turnStarted` consumes both for the player whose turn
+  starts (the following `manaChanged` events show the result);
+* `currentPlayer` (`turnStarted.player`) and `gameOver` (the `gameOver` event);
+* both hands: order and `instanceId`s; for your own hand also `name`, `type` and
+  `manaCost` of every card (every card that enters your hand arrives with its
+  data);
+* deck sizes;
+* each board: order, `instanceId`, `attack`, `health`, `maxHealth`, taunt,
+  divine shield, frozen, `isCursed`, `isBlind`;
+* the `instanceId`s of both secret zones.
+
+`test/events.test.js` checks this after every action of 120 games with random
+decks and random (also invalid) moves, plus 6 full AI-vs-AI games; it also
+replays `unitRemoved` and both Spirit Healer heals.
+
+**Snapshot only** (no events; read them from the snapshot, the test asserts the
+snapshot always carries them): `canAttack`, `hasAttacked` and `attacksThisTurn`
+of units, and the current `manaCost` of Ancient Colossus (it gets cheaper as
+units die, in your hand and deck).
 
 **The snapshot is authoritative.** If a client's own model ever disagrees with
 a snapshot, it must take the snapshot.
@@ -337,6 +426,8 @@ The stream never reveals more than the snapshot rules allow:
   Lord / Chaos Imp, The Coin from Arcane Wisp, stolen cards (both players knew
   them), copies made from the opponent's hand are hidden for the opponent.
 * AI planning never writes to the real game's event log.
+* The answer to a rejected request goes only to its sender (section 2.2), and the
+  legacy `animation` of a played secret carries no identity (section 4).
 
 ### 5.7 Targets of spells and abilities
 
@@ -387,6 +478,21 @@ order on one connection, so this only happens after reconnects or client bugs.
 
 After `attemptReconnect` or `resync` the server's cursor for that seat is at the
 newest event; later messages continue from there.
+
+`resync` is rate-limited per socket: the first request is answered at once, at
+most one answer follows per 250 ms, and requests that arrive within that window
+are merged into one answer at its end (using the latest `lastEventSeq`). The
+client therefore always gets an up-to-date answer, but never more than four per
+second.
+
+### 6.3 One game per socket
+
+A socket controls exactly one game at a time: the game it was last bound to
+(start of a PvP or AI game, or a successful `attemptReconnect`). Binding it to a
+new game first drops its listeners for the previous one, and when a game is
+removed (5 s after its end) the server stops listening to its sockets for it.
+After a reconnect the old socket is unbound, so a stale connection can no longer
+play, attack, surrender or chat in that game.
 
 ---
 
@@ -510,7 +616,7 @@ the opponent).
 **`cardDiscarded`** `{ player, card: CardView, source }` – Chaos Lord / Chaos Imp.
 
 ```json
-{ "seq": 72, "type": "cardDiscarded", "player": "self", "card": { "instanceId": "gmsWPajEk0bO", "name": "Earth Golem", "type": "unit", "manaCost": 5, "effect": "Taunt", "image": "earthGolem", "rarity": "uncommon", "attack": 4, "health": 8, "maxHealth": 8, "hasTaunt": true, "hasDivineShield": false, "frozen": false }, "source": { "kind": "unit", "instanceId": "iXk9KOcLjnqj", "owner": "self" } }
+{ "seq": 72, "type": "cardDiscarded", "player": "self", "card": { "instanceId": "gmsWPajEk0bO", "name": "Earth Golem", "type": "unit", "manaCost": 5, "effect": "Taunt", "image": "earthGolem", "rarity": "uncommon", "attack": 4, "health": 8, "maxHealth": 8, "hasTaunt": true, "hasDivineShield": false, "frozen": false, "isCursed": false, "isBlind": false }, "source": { "kind": "unit", "instanceId": "iXk9KOcLjnqj", "owner": "self" } }
 ```
 
 **`cardRemovedFromHand`** `{ player, card: CardView, reason: 'expired' }` – the Fate
@@ -534,14 +640,14 @@ Mind Theft. With `burned: true` the thief's hand was full: the card is gone,
 `handIndex` is `null`, and the thief sees it hidden.
 
 ```json
-{ "seq": 203, "type": "cardStolen", "from": "opponent", "to": "self", "card": { "instanceId": "mFuhrH9zmYiw", "name": "Vigilant Guard", "type": "unit", "manaCost": 3, "effect": "Taunt. Draw a card when played", "image": "vigilantGuard", "rarity": "uncommon", "attack": 2, "health": 4, "maxHealth": 4, "hasTaunt": true, "hasDivineShield": false, "frozen": false }, "handIndex": 3, "burned": false, "source": { "kind": "card", "instanceId": "ppIs5zyp8tfa", "owner": "self" } }
+{ "seq": 203, "type": "cardStolen", "from": "opponent", "to": "self", "card": { "instanceId": "mFuhrH9zmYiw", "name": "Vigilant Guard", "type": "unit", "manaCost": 3, "effect": "Taunt. Draw a card when played", "image": "vigilantGuard", "rarity": "uncommon", "attack": 2, "health": 4, "maxHealth": 4, "hasTaunt": true, "hasDivineShield": false, "frozen": false, "isCursed": false, "isBlind": false }, "handIndex": 3, "burned": false, "source": { "kind": "card", "instanceId": "ppIs5zyp8tfa", "owner": "self" } }
 ```
 
 **`cardsShuffledIntoDeck`** `{ player, cards: CardView[] (anonymous for the opponent), deckSize, source }` –
 Echo Warrior, Fire Dragon, Arcane Summoner.
 
 ```json
-{ "seq": 129, "type": "cardsShuffledIntoDeck", "player": "self", "cards": [{ "instanceId": "A6htdDnBFULp", "name": "Echo Warrior", "type": "unit", "manaCost": 5, "effect": "When played, shuffle a copy of this card into your deck", "image": "echoWarrior", "rarity": "epic", "attack": 4, "health": 4, "maxHealth": 4, "hasTaunt": false, "hasDivineShield": false, "frozen": false }], "deckSize": 22, "source": { "kind": "unit", "instanceId": "5MCcKq7MjeZ6", "owner": "self" } }
+{ "seq": 129, "type": "cardsShuffledIntoDeck", "player": "self", "cards": [{ "instanceId": "A6htdDnBFULp", "name": "Echo Warrior", "type": "unit", "manaCost": 5, "effect": "When played, shuffle a copy of this card into your deck", "image": "echoWarrior", "rarity": "epic", "attack": 4, "health": 4, "maxHealth": 4, "hasTaunt": false, "hasDivineShield": false, "frozen": false, "isCursed": false, "isBlind": false }], "deckSize": 22, "source": { "kind": "unit", "instanceId": "5MCcKq7MjeZ6", "owner": "self" } }
 ```
 
 **`handRedrawn`** `{ player, returned: CardView[], kept: instanceId[], drawn: CardView[], deckSize }` –
@@ -571,8 +677,8 @@ Spirit, Ambusher). Stats and keywords are the values right after the unit's own
 on-play setup.
 
 ```json
-{ "seq": 43, "type": "unitSummoned", "player": "opponent", "unit": { "instanceId": "s2C2EudYDwi-", "name": "Death Prophet", "type": "unit", "manaCost": 1, "effect": "When this minion dies, draw a card", "image": "deathProphet", "rarity": "common", "attack": 2, "health": 1, "maxHealth": 1, "hasTaunt": false, "hasDivineShield": false, "frozen": false }, "position": 0, "reason": "played", "source": null }
-{ "seq": 120, "type": "unitSummoned", "player": "self", "unit": { "instanceId": "P09ofre-xhnr", "name": "Mirror Image", "type": "unit", "manaCost": 0, "effect": "Taunt", "image": "mirrorImage", "rarity": "common", "attack": 0, "health": 2, "maxHealth": 2, "hasTaunt": true, "hasDivineShield": false, "frozen": false }, "position": 1, "reason": "summoned", "source": { "kind": "card", "instanceId": "2SASgB23OtSH", "owner": "self" } }
+{ "seq": 43, "type": "unitSummoned", "player": "opponent", "unit": { "instanceId": "s2C2EudYDwi-", "name": "Death Prophet", "type": "unit", "manaCost": 1, "effect": "When this minion dies, draw a card", "image": "deathProphet", "rarity": "common", "attack": 2, "health": 1, "maxHealth": 1, "hasTaunt": false, "hasDivineShield": false, "frozen": false, "isCursed": false, "isBlind": false }, "position": 0, "reason": "played", "source": null }
+{ "seq": 120, "type": "unitSummoned", "player": "self", "unit": { "instanceId": "P09ofre-xhnr", "name": "Mirror Image", "type": "unit", "manaCost": 0, "effect": "Taunt", "image": "mirrorImage", "rarity": "common", "attack": 0, "health": 2, "maxHealth": 2, "hasTaunt": true, "hasDivineShield": false, "frozen": false, "isCursed": false, "isBlind": false }, "position": 1, "reason": "summoned", "source": { "kind": "card", "instanceId": "2SASgB23OtSH", "owner": "self" } }
 ```
 
 **`spellCast`** `{ player, card: CardView, targets: Ref[] }` – the spell resolves now;
@@ -617,7 +723,9 @@ cost mana and have `targets: []`.
 fires; its effects follow. `trigger`: `onPlay`, `onSpellCast`, `onAttack`,
 `onCombat` (Frost Giant / Frost Knight hit), `onKill`, `onDamageTaken`,
 `onDeath`, `onUnitDeath` (another unit died), `onDivineShieldLost`, `startOfTurn`,
-`endOfTurn`. `onPlay` is only sent when the on-play ability has a visible effect.
+`endOfTurn`, `curse` (a cursed unit takes its extra hit; `source` and the only
+target are the cursed unit). `onPlay` is only sent when the on-play ability has a
+visible effect.
 `triggered` is also sent for a unit that is already dead (its on-death ability).
 
 ```json
@@ -627,7 +735,7 @@ fires; its effects follow. `trigger`: `onPlay`, `onSpellCast`, `onAttack`,
 ### Combat
 
 **`attackDeclared`** `{ attacker: Ref, target: Ref }` – a valid attack starts
-(invalid attacks produce no events).
+(rejected attacks produce no events, section 2.2).
 
 ```json
 { "seq": 44, "type": "attackDeclared", "attacker": { "kind": "unit", "instanceId": "s2C2EudYDwi-", "owner": "opponent" }, "target": { "kind": "hero", "owner": "self" } }
@@ -654,8 +762,9 @@ misses its counter-hit).
 **`damage`** `{ target: Ref, amount, health, lethal, source, ...flags }` – `health` is
 the value after the hit (may be negative), `lethal` means it will die (a
 `unitDied` follows for units; for heroes the game ends). Flags:
-`counterAttack: true` (the defender's hit back), `cursed: true` (Cursed Warrior's
-second hit), `ignoresDivineShield: true` (Death Touch), `bonus: 2 | -2` (Assassin
+`counterAttack: true` (the defender's hit back), `cursed: true` (the extra hit a
+cursed unit takes, Cursed Warrior; `source` is the cursed unit itself and a
+`triggered` with `trigger: 'curse'` comes right before it), `ignoresDivineShield: true` (Death Touch), `bonus: 2 | -2` (Assassin
 Scout / Sneaky Infiltrator against heroes), `cause: 'fatigue'`. For heroes
 `amount` is the nominal damage even if it exceeds the remaining health.
 
@@ -707,7 +816,7 @@ a turn start is `keywordLost` with `source: null`.
 Mystic Reversal swapping a 0-attack unit to 0 health).
 
 ```json
-{ "seq": 76, "type": "unitDied", "unit": { "kind": "unit", "instanceId": "s2C2EudYDwi-", "owner": "opponent" }, "card": { "instanceId": "s2C2EudYDwi-", "name": "Death Prophet", "type": "unit", "manaCost": 1, "effect": "When this minion dies, draw a card", "image": "deathProphet", "rarity": "common", "attack": 2, "health": -1, "maxHealth": 1, "hasTaunt": false, "hasDivineShield": false, "frozen": false }, "cause": "damage" }
+{ "seq": 76, "type": "unitDied", "unit": { "kind": "unit", "instanceId": "s2C2EudYDwi-", "owner": "opponent" }, "card": { "instanceId": "s2C2EudYDwi-", "name": "Death Prophet", "type": "unit", "manaCost": 1, "effect": "When this minion dies, draw a card", "image": "deathProphet", "rarity": "common", "attack": 2, "health": -1, "maxHealth": 1, "hasTaunt": false, "hasDivineShield": false, "frozen": false, "isCursed": false, "isBlind": false }, "cause": "damage" }
 ```
 
 **`unitRemoved`** `{ unit: Ref, card: CardView, reason: 'noSpaceToReturn' }` – a
@@ -726,14 +835,14 @@ the unit moves to `to`'s board at `position`. `reason`: `mindControl`,
 Polymorph Wave.
 
 ```json
-{ "seq": 235, "type": "unitTransformed", "unit": { "kind": "unit", "instanceId": "OeOdIMmpJ9bL", "owner": "self" }, "into": { "instanceId": "EupddnjhWs4b", "name": "Duck", "type": "unit", "manaCost": 1, "effect": "Quack! I used to be something more majestic...", "image": "duck", "rarity": "common", "attack": 1, "health": 1, "maxHealth": 1, "hasTaunt": false, "hasDivineShield": false, "frozen": false }, "position": 0, "source": { "kind": "card", "instanceId": "gsOmA0jfhBTF", "owner": "self" } }
+{ "seq": 235, "type": "unitTransformed", "unit": { "kind": "unit", "instanceId": "OeOdIMmpJ9bL", "owner": "self" }, "into": { "instanceId": "EupddnjhWs4b", "name": "Duck", "type": "unit", "manaCost": 1, "effect": "Quack! I used to be something more majestic...", "image": "duck", "rarity": "common", "attack": 1, "health": 1, "maxHealth": 1, "hasTaunt": false, "hasDivineShield": false, "frozen": false, "isCursed": false, "isBlind": false }, "position": 0, "source": { "kind": "card", "instanceId": "gsOmA0jfhBTF", "owner": "self" } }
 ```
 
 **`unitReturnedToHand`** `{ unit: Ref, player, card: CardView, handIndex, source }` –
 Soothing Return. The card keeps its `instanceId` (and, as today, its damage).
 
 ```json
-{ "seq": 125, "type": "unitReturnedToHand", "unit": { "kind": "unit", "instanceId": "EjpJmiV_AYGZ", "owner": "opponent" }, "player": "opponent", "card": { "instanceId": "EjpJmiV_AYGZ", "name": "Spirit Healer", "type": "unit", "manaCost": 5, "effect": "When you cast a spell, restore 2 health to your hero", "image": "spiritHealer", "rarity": "rare", "attack": 4, "health": 1, "maxHealth": 4, "hasTaunt": false, "hasDivineShield": false, "frozen": false }, "handIndex": 5, "source": { "kind": "card", "instanceId": "m5-FIRUl0R2b", "owner": "self" } }
+{ "seq": 125, "type": "unitReturnedToHand", "unit": { "kind": "unit", "instanceId": "EjpJmiV_AYGZ", "owner": "opponent" }, "player": "opponent", "card": { "instanceId": "EjpJmiV_AYGZ", "name": "Spirit Healer", "type": "unit", "manaCost": 5, "effect": "When you cast a spell, restore 2 health to your hero", "image": "spiritHealer", "rarity": "rare", "attack": 4, "health": 1, "maxHealth": 4, "hasTaunt": false, "hasDivineShield": false, "frozen": false, "isCursed": false, "isBlind": false }, "handIndex": 5, "source": { "kind": "card", "instanceId": "m5-FIRUl0R2b", "owner": "self" } }
 ```
 
 ---
@@ -788,8 +897,8 @@ ready for player-chosen targets without breaking changes:
    * otherwise queue the events for animation in order and, when they are done
      (or immediately when skipping animations), commit the snapshot and set
      `lastSeq = eventSeq`.
-   A message without events (e.g. a rejected move) only updates the snapshot and
-   `notification`.
+   A message without events (the answer to a rejected request, sent only to you)
+   only updates the snapshot and `notification`.
 4. **Animate from events, settle from the snapshot.** Every event already has
    the resulting numbers, so the board can be updated step by step while the
    animation plays; after the queue the client should show exactly the snapshot.
@@ -827,7 +936,9 @@ replay guarantee still holds.
 * A dead unit can still be the source of effects after `unitDied` (its on-death
   ability), and its `card.health` in `unitDied` can be negative.
 * Cursed Warrior's double damage is a second `damage` event with `cursed: true`
-  that comes after the other combat deaths.
+  (after `triggered` with `trigger: 'curse'`) that comes after the other combat
+  deaths and after the attacker's on-hit abilities (Frost Giant, Shadow Priest,
+  Mana Vampire); Shadow Priest and Mana Vampire do not count it.
 * Flame Warrior dying from its own attack recoil does not run on-death abilities.
 * Mana Crystal's on-death mana only happens when it dies while attacking; Soul
   Collector only draws when it kills while attacking.
