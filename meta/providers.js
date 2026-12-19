@@ -13,7 +13,17 @@ const { isUuid } = require('./auth');
 const ABILITY_COST_MIN = 0;
 const ABILITY_COST_MAX = 10;
 
-class ProviderError extends Error {}
+// Thrown when a provider cannot answer. GameManager may show `message` to the
+// player, so it stays a plain sentence; `detail` (for the log) says what failed.
+const PLAYER_MESSAGE = 'Your game data could not be loaded. Try again in a moment.';
+
+class ProviderError extends Error {
+    constructor(detail, message = PLAYER_MESSAGE) {
+        super(message);
+        this.name = 'ProviderError';
+        this.detail = detail;
+    }
+}
 
 function clampAbilityCost(value) {
     const cost = Number.isInteger(value) ? value : 2;
@@ -59,21 +69,31 @@ function createLoadoutProvider({ db, caps, legal, legacy, log = console }) {
         return { ...loadout, ok: false, error: 'legal_acceptance_required' };
     }
 
+    async function get(userId) {
+        if (!isUuid(userId)) throw new ProviderError('loadout: invalid user id');
+        const state = await caps.ensureKnown('matchLoadout');
+        let loadout;
+        if (state === 'available') {
+            loadout = normalizeLoadout(await db.rpc('get_match_loadout', { p_user_id: userId }), userId);
+        } else if (state === 'missing' || state === 'denied') {
+            // LEGACY: get_match_loadout is not deployed yet
+            loadout = normalizeLoadout(await legacy.loadout(userId), userId);
+        } else {
+            throw new ProviderError('database not reachable');
+        }
+        if (loadout.ok === false) return loadout;
+        return (await legalRefusal(userId, loadout)) || loadout;
+    }
+
     return {
         async get(userId) {
-            if (!isUuid(userId)) throw new ProviderError('loadout: invalid user id');
-            const state = await caps.ensureKnown('matchLoadout');
-            let loadout;
-            if (state === 'available') {
-                loadout = normalizeLoadout(await db.rpc('get_match_loadout', { p_user_id: userId }), userId);
-            } else if (state === 'missing' || state === 'denied') {
-                // LEGACY: get_match_loadout is not deployed yet
-                loadout = normalizeLoadout(await legacy.loadout(userId), userId);
-            } else {
-                throw new ProviderError('database not reachable');
+            try {
+                return await get(userId);
+            } catch (error) {
+                if (error instanceof ProviderError) throw error;
+                // database errors name functions and tables: keep them in the log only
+                throw new ProviderError(error && error.message);
             }
-            if (loadout.ok === false) return loadout;
-            return (await legalRefusal(userId, loadout)) || loadout;
         }
     };
 }

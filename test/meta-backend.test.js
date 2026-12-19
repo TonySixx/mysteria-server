@@ -180,7 +180,7 @@ test('loadout: z get_match_loadout; username jen z DB; cena schopnosti se oříz
         hero: { id: 1, name: 'Mage', ability_cost: 999 }
     }), USERS.alice);
     assert.equal(normalized.hero.ability_cost, 10);
-    assert.throws(() => normalizeLoadout(loadoutFor(USERS.bob), USERS.alice), /mismatch/);
+    assert.throws(() => normalizeLoadout(loadoutFor(USERS.bob), USERS.alice), error => /mismatch/.test(error.detail));
     assert.throws(() => normalizeLoadout({ ...loadoutFor(USERS.alice), deck: { cards: [{ id: 1, quantity: 9 }] } }, USERS.alice));
     await assert.rejects(env.loadouts.get('not-a-uuid'));
     // ok:false from the database is passed on with its code
@@ -214,7 +214,8 @@ test('právní brána: nečitelná tabulka = hra se nespustí (fail closed); ži
     fail = true;
     await env.caps.refresh();
     assert.equal(env.caps.state('legalAcceptances'), 'denied');
-    await assert.rejects(env.loadouts.get(USERS.alice), /cannot be read/);
+    await assert.rejects(env.loadouts.get(USERS.alice), error => /cannot be read/.test(error.detail)
+        && !/legal_acceptances|rpc/.test(error.message));
 
     const legacyDb = await backend(legacyHandlers());
     const loadout = await legacyDb.loadouts.get(USERS.alice);
