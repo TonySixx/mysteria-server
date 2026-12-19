@@ -17,7 +17,7 @@ const { createLoadoutProvider, createProfileProvider, normalizeLoadout } = requi
 const { createLegacyBackend, deckProblem } = require('../meta/legacy');
 const { ResultQueue } = require('../meta/resultQueue');
 const { MatchRecorder, validateResult, toRpcArgs, plainResult } = require('../meta/recorder');
-const { rewardEarnedPayload } = require('../meta/rewards');
+const { rewardEarnedPayload, BLOCK_MESSAGES } = require('../meta/rewards');
 const {
     USERS, ok, pgError, networkError, createFakeSupabase, filterValue, silentLog
 } = require('./meta/fakes');
@@ -322,13 +322,22 @@ test('výsledek: dočasná chyba se zkusí znovu hned jednou a projde', async ()
 
 test('výsledek: souhrn z DB jde do rewardEarned beze změny (proč se hra nezapočítala)', () => {
     const side = {
-        result: 'win', countsForRewards: false, rewardBlockedReason: 'short_game', gold: 0, goldBalance: 40,
-        rankBefore: 1000, rankAfter: 1000, rankDelta: 0, completedChallenges: [], challengeProgress: [], unlockedCardBacks: [],
-        someFutureField: { nested: true }
+        result: 'win', countsForStats: false, countsForRewards: false, rewardBlockedReason: 'opponent_left_early',
+        gold: 0, goldBalance: 40, rankBefore: 1000, rankAfter: 1000, rankDelta: 0,
+        completedChallenges: [], challengeProgress: [], unlockedCardBacks: [], someFutureField: { nested: true }
     };
-    const payload = rewardEarnedPayload({ gameId: 'g', player1: side, player2: null }, 'player1');
+    const payload = rewardEarnedPayload({ gameId: 'g', rewardBlockedReason: 'short_game', player1: side, player2: null }, 'player1');
     for (const [key, value] of Object.entries(side)) assert.deepEqual(payload[key], value, key);
-    assert.match(payload.message, /does not count/);
+    assert.match(payload.message, /opponent left the game early/);
+    // a readable text for every code of record_match_result (a60); unknown codes still get one
+    const codes = ['left_early', 'opponent_left_early', 'short_game', 'same_opponent_cap', 'ai_daily_cap'];
+    for (const code of codes) {
+        const message = rewardEarnedPayload({ player1: { ...side, rewardBlockedReason: code } }, 'player1').message;
+        assert.equal(message, BLOCK_MESSAGES[code], code);
+        assert.ok(!/\d/.test(message), `${code}: no numbers (they live in game_rules)`);
+    }
+    assert.match(rewardEarnedPayload({ player1: { ...side, rewardBlockedReason: 'new_code' } }, 'player1').message, /did not count/);
+    assert.equal(rewardEarnedPayload({ player1: { ...side, rewardBlockedReason: 'left_early' } }, 'player1').rewardBlockedReason, 'left_early');
     assert.equal(rewardEarnedPayload({ gameId: 'g', player1: side, player2: null }, 'player2'), null);
     const withMessage = rewardEarnedPayload({ player1: { ...side, message: 'From the database' } }, 'player1');
     assert.equal(withMessage.message, 'From the database');

@@ -7,9 +7,18 @@
 // GameManager sends rewardEarned right after a game; the recorder uses this function
 // when a queued result is recorded later (then with `delayed: true`).
 
+// Codes from record_match_result (a60). Per player (side.rewardBlockedReason):
+// left_early, opponent_left_early, same_opponent_cap, ai_daily_cap; for the game
+// (summary.rewardBlockedReason): short_game, same_opponent_cap, ai_daily_cap. The
+// codes go to the client unchanged; these texts are only the fallback `message`.
+// The numbers (turns, games, hours) live in game_rules, so the texts name none.
 const BLOCK_MESSAGES = {
-    short_game: 'This game ended before turn 4, so it does not count for you.',
-    same_opponent_cap: 'You already had the maximum number of rewarded games against this opponent today, so this one does not count.'
+    left_early: 'You left the game early: it counts as a loss and pays no rewards.',
+    opponent_left_early: 'Your opponent left the game early, so it does not count for you.',
+    short_game: 'This game ended early, so it pays no rewards.',
+    same_opponent_cap: 'You have already played the maximum number of rewarded games against this opponent '
+        + 'recently, so this one does not count.',
+    ai_daily_cap: 'You have reached the limit of rewarded AI wins for now, so this game pays no rewards.'
 };
 
 function rewardMessage(side) {
@@ -51,4 +60,4 @@ function createLateRewardDelivery({ sessions, memory = 2000 }) {
     };
 }
 
-module.exports = { rewardEarnedPayload, rewardMessage, createLateRewardDelivery };
+module.exports = { rewardEarnedPayload, rewardMessage, createLateRewardDelivery, BLOCK_MESSAGES };
