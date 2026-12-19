@@ -66,8 +66,8 @@ vyprázdnit (SIGTERM).
 
 Server sám zjistí, které funkce a tabulky 2.0 v databázi jsou (`get_match_loadout`, `record_match_result`,
 `legal_acceptances`, `legal_documents`), každou zvlášť, při startu a pak každých 10 minut. Dokud nejsou,
-používá kód označený LEGACY (`meta/legacy.js`: balíček a zápis výsledku po staru). `meta/compat.js` drží
-spolupráci s dnešním `GameManager.js`. Obojí se při vydání 2.0 smaže.
+používá kód označený LEGACY (`meta/legacy.js`: balíček a zápis výsledku po staru), který se při vydání
+2.0 smaže.
 
 ## Testy
 
