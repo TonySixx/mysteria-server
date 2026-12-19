@@ -14,14 +14,17 @@ SELECT test.check('b10: every rule-breaking legacy name renamed close to the ori
        AND (SELECT username FROM public.profiles WHERE id = test.u('U_html'))   = 'Xbyb'
        AND (SELECT username FROM public.profiles WHERE id = test.u('U_long'))   = 'a_very_long_username'
        AND (SELECT username ~ '^player(_[0-9]{4})?$' FROM public.profiles WHERE id = test.u('U_admin'))
-       AND (SELECT username ~ '^player(_[0-9]{4})?$' FROM public.profiles WHERE id = test.u('U_ai')),
+       AND (SELECT username ~ '^player(_[0-9]{4})?$' FROM public.profiles WHERE id = test.u('U_ai'))
+       AND (SELECT username <> 'Admin1' AND public.username_problem(username) IS NULL
+            FROM public.profiles WHERE id = test.u('U_admin1'))
+       AND (SELECT username FROM public.profiles WHERE id = test.u('U_badminton')) = 'Badminton',
        (SELECT string_agg(old_username || ' -> ' || new_username, '; ' ORDER BY changed_at)
         FROM public.username_changes WHERE reason = 'policy_cleanup'));
 SELECT test.check('b10: of a case-duplicate pair the older account keeps the name',
        (SELECT username FROM public.profiles WHERE id = test.u('U_merlin_old')) = 'merlin'
        AND (SELECT username ~ '^Merlin_[0-9]{4}$' FROM public.profiles WHERE id = test.u('U_merlin_new')));
-SELECT test.check('b10: 8 renames logged once (second run renamed nothing)',
-       (SELECT count(*) FROM public.username_changes WHERE reason = 'policy_cleanup') = 8);
+SELECT test.check('b10: 9 renames logged once (second run renamed nothing)',
+       (SELECT count(*) FROM public.username_changes WHERE reason = 'policy_cleanup') = 9);
 SELECT test.raises('b10: database refuses a rule-breaking name',
                    format($$UPDATE public.profiles SET username = 'bad name' WHERE id = %L$$, test.u('Neo')), 'profiles_username_rules');
 SELECT test.raises('b10: database refuses a case-duplicate',
@@ -30,6 +33,13 @@ SELECT test.raises('b10: database refuses a case-duplicate',
 -- =============================================================================
 -- B. Lock-down (b20): direct client writes are refused
 -- =============================================================================
+SELECT test.check('b20: the legendary back Mallory wrote into her profile before b20 is back to the default',
+       (SELECT card_back_id FROM public.profiles WHERE id = test.u('Mallory')) = 1
+       AND NOT EXISTS (SELECT 1 FROM public.profiles p
+                       WHERE p.card_back_id IS DISTINCT FROM public._effective_card_back_id(p.id)));
+SELECT test.check('b20: the gold Mallory wrote before b20 is booked as one reconcile ledger row',
+       (SELECT count(*) FROM public.gold_transactions WHERE player_id = test.u('Mallory') AND reason = 'reconcile') = 1
+       AND (SELECT sum(delta) FROM public.gold_transactions WHERE player_id = test.u('Mallory')) = test.gold('Mallory'));
 SELECT test.login('Neo');
 SET ROLE authenticated;
 SELECT test.raises('lock-down: own gold',          $$UPDATE public.player_currency SET gold_amount = 999999 WHERE player_id = auth.uid()$$, '42501');
@@ -89,6 +99,10 @@ SELECT test.check('RPC after lock-down: accept_challenge / get_my_challenges',
 SELECT test.check('RPC after lock-down: set_hero, equip_card_back, get_my_card_backs',
        public.set_hero(2) ->> 'heroId' = '2' AND (public.equip_card_back(1) ->> 'equippedId')::int = 1
        AND jsonb_array_length(public.get_my_card_backs() -> 'backs') = 9);
+SELECT test.check('RPC after lock-down: buy_card_back + equip_card_back (opened by b20)',
+       (public.buy_card_back(3) ->> 'goldBalance') IS NOT NULL AND (public.equip_card_back(3) ->> 'equippedId')::int = 3);
+SELECT test.raises('RPC after lock-down: claim_challenge is callable (not completed -> not_claimable, not 42501)',
+       $$SELECT public.claim_challenge(4)$$, 'not_claimable');
 SELECT test.check('RPC after lock-down: accept_terms, check_username',
        (public.accept_terms('1.0', '1.0', true) ->> 'accepted')::boolean
        AND public.check_username('merlin') ->> 'problem' = 'taken');
@@ -105,6 +119,8 @@ SELECT test.raises('anon: no gold',        $$SELECT count(*) FROM public.player_
 SELECT test.raises('anon: no decks',       $$SELECT count(*) FROM public.decks$$, '42501');
 SELECT test.raises('anon: no history',     $$SELECT count(*) FROM public.game_history$$, '42501');
 SELECT test.raises('anon: no RPC writes',  $$SELECT public.buy_pack(1)$$, '42501');
+SELECT test.raises('anon: no claims',      $$SELECT public.claim_challenge(2)$$, '42501');
+SELECT test.raises('anon: no card backs',  $$SELECT public.get_my_card_backs()$$, '42501');
 SELECT test.check('anon: check_username for the registration form', public.check_username('Brand_New') ->> 'available' = 'true');
 RESET ROLE;
 
@@ -124,6 +140,10 @@ SET ROLE service_role;
 SELECT test.check('game server after release: loadout + result recording',
        (public.get_match_loadout(test.u('Late')) ->> 'ok')::boolean
        AND (test.match('late-1', 'pvp', 'Late', 'Neo', 'player1', 'heroDefeated', 10) #>> '{player1,gold}')::int = 50);
+SELECT test.raises('capability probe after release: invalid_argument, nothing written',
+       $$SELECT public.record_match_result('', 'capability-probe', '00000000-0000-0000-0000-000000000000', NULL,
+                                           'draw', 'capability-probe', 0, 0, NULL, '[]'::jsonb, '[]'::jsonb)$$,
+       'invalid_argument');
 SELECT test.works('1.x server (service_role) still writes directly',
        format('UPDATE public.player_currency SET gold_amount = gold_amount WHERE player_id = %L', test.u('Late')));
 RESET ROLE;
@@ -148,3 +168,45 @@ SELECT test.check('future tables/functions of postgres are closed by default',
        AND NOT has_function_privilege('authenticated', 'public.zz_future_fn()', 'EXECUTE'));
 DROP TABLE public.zz_future_table;
 DROP FUNCTION public.zz_future_fn();
+
+-- =============================================================================
+-- E. The leaderboard view of a70 (when present) after the lock-down
+-- =============================================================================
+DO $$
+BEGIN
+    IF to_regclass('public.leaderboard') IS NULL THEN
+        PERFORM test.check('leaderboard view (a70) not applied in this run - skipped', true);
+        RETURN;
+    END IF;
+    PERFORM test.check('leaderboard: runs with the reader''s rights (security_invoker), so RLS of profiles applies',
+        (SELECT reloptions @> ARRAY['security_invoker=true'] FROM pg_class WHERE oid = 'public.leaderboard'::regclass));
+    PERFORM test.check('leaderboard: every column is a public profile column or computed from them (no e-mail, no auth data)',
+        NOT EXISTS (SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'leaderboard'
+                      AND column_name NOT IN (SELECT column_name FROM information_schema.columns
+                                              WHERE table_schema = 'public' AND table_name = 'profiles')
+                      AND column_name NOT IN ('win_rate', 'rank_position', 'wins_position', 'win_rate_position'))
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid
+                        WHERE r.ev_class = 'public.leaderboard'::regclass AND d.refobjid <> 'public.leaderboard'::regclass
+                          AND d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass
+                          AND d.refobjid <> 'public.profiles'::regclass),
+        (SELECT string_agg(column_name::text, ', ' ORDER BY ordinal_position) FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'leaderboard'));
+    PERFORM test.check('leaderboard: readable by anon and players, writable by nobody',
+        has_table_privilege('anon', 'public.leaderboard', 'SELECT')
+        AND has_table_privilege('authenticated', 'public.leaderboard', 'SELECT')
+        AND NOT has_table_privilege('anon', 'public.leaderboard', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        AND NOT has_table_privilege('authenticated', 'public.leaderboard', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'));
+END
+$$;
+SELECT test.logout();
+SET ROLE anon;
+DO $$
+BEGIN
+    IF to_regclass('public.leaderboard') IS NOT NULL THEN
+        PERFORM test.check('leaderboard: anon sees the same players as in profiles',
+            (SELECT count(*) FROM public.leaderboard) = (SELECT count(*) FROM public.profiles));
+    END IF;
+END
+$$;
+RESET ROLE;

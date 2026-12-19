@@ -16,7 +16,8 @@
 --      ledger and acceptances. Every change goes through the checked functions
 --      of a30-a60 (buy_pack, save_deck, claim_challenge, ...), which take the
 --      player from the login. Anonymous visitors read only the catalogue and the
---      public profiles. This is applied to every table and function in the
+--      public profiles (also through the leaderboard view of a70, which runs with
+--      the reader's own rights, so it never shows more than profiles does). This is applied to every table and function in the
 --      schema, not only to the ones listed here, so nothing created by another
 --      migration is left open by mistake (see "OTHER MIGRATIONS" below).
 --   2. The old functions are switched off for players: create_profile,
@@ -73,7 +74,8 @@ BEGIN
     IF to_regprocedure('public.record_match_result(text,text,uuid,uuid,text,text,integer,integer,text,jsonb,jsonb)') IS NULL
        OR to_regprocedure('public.save_deck(uuid,text,jsonb,boolean)') IS NULL
        OR to_regprocedure('public.ensure_my_profile()') IS NULL
-       OR to_regprocedure('public._effective_card_back_id(uuid)') IS NULL THEN
+       OR to_regprocedure('public._effective_card_back_id(uuid)') IS NULL
+       OR to_regprocedure('public.get_my_match_history(integer,integer)') IS NULL THEN
         RAISE EXCEPTION 'b20 NOT applied: apply the a-migrations (a10..a60) first';
     END IF;
 END
@@ -94,16 +96,17 @@ AS $l$
             'profiles', 'player_currency', 'player_cards', 'decks', 'deck_cards', 'player_challenges',
             'game_history', 'cards', 'card_packs', 'challenges', 'heroes', 'gold_transactions',
             'card_backs', 'player_card_backs', 'player_progress', 'legal_documents',
-            'legal_acceptances', 'game_rules']
+            'legal_acceptances', 'game_rules', 'leaderboard']
         -- tables anonymous visitors may read
         WHEN 'anon_read' THEN ARRAY[
             'profiles', 'cards', 'card_packs', 'challenges', 'heroes', 'card_backs', 'game_rules',
-            'legal_documents']
+            'legal_documents', 'leaderboard']
         -- functions signed-in players may call (the 2.0 client RPCs)
         WHEN 'authenticated_rpc' THEN ARRAY[
             'accept_challenge(integer)', 'accept_terms(text,text,boolean)', 'buy_card_back(integer)',
             'buy_pack(integer)', 'check_username(text)', 'claim_challenge(integer)', 'delete_deck(uuid)',
             'ensure_my_profile()', 'equip_card_back(integer)', 'get_my_card_backs()', 'get_my_challenges()',
+            'get_my_match_history(integer,integer)',
             'save_deck(uuid,text,jsonb,boolean)', 'set_active_deck(uuid)', 'set_hero(integer)',
             'set_username(text)', 'username_problem(text)']
         -- functions anonymous visitors may call
@@ -261,6 +264,7 @@ GRANT EXECUTE ON FUNCTION public.get_my_challenges(), public.accept_challenge(in
                           public.save_deck(uuid, text, jsonb, boolean), public.delete_deck(uuid),
                           public.set_active_deck(uuid), public.set_hero(integer), public.get_my_card_backs(),
                           public.ensure_my_profile(), public.accept_terms(text, text, boolean),
+                          public.get_my_match_history(integer, integer),
                           public.set_username(text), public.check_username(text), public.username_problem(text)
     TO authenticated;
 GRANT EXECUTE ON FUNCTION public.check_username(text), public.username_problem(text) TO anon;
@@ -356,13 +360,19 @@ WITH rel AS (
                AND relname <> ALL (pg_temp.b20_allowed('authenticated_read'))
                AND note NOT LIKE '[client:authenticated]%' AND note NOT LIKE '[client:anon]%')
     UNION ALL
+    SELECT 'every view clients can read runs with the caller''s rights (security_invoker, RLS applies)',
+           (SELECT string_agg(relname, ', ') FROM rel
+             WHERE relkind IN ('v', 'm')
+               AND (has_table_privilege('anon', oid, 'SELECT') OR has_table_privilege('authenticated', oid, 'SELECT'))
+               AND NOT COALESCE((SELECT c.reloptions FROM pg_class c WHERE c.oid = rel.oid) @> ARRAY['security_invoker=true'], false))
+    UNION ALL
     SELECT 'no sequence usable by anon/authenticated',
            (SELECT string_agg(c.relname, ', ') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = 'public' AND c.relkind = 'S'
                AND (has_sequence_privilege('anon', c.oid, 'USAGE,SELECT,UPDATE')
                  OR has_sequence_privilege('authenticated', c.oid, 'USAGE,SELECT,UPDATE')))
     UNION ALL
-    SELECT 'players can call all 16 client RPCs',
+    SELECT 'players can call all 17 client RPCs',
            (SELECT string_agg(x.sig, ', ') FROM unnest(pg_temp.b20_allowed('authenticated_rpc')) AS x(sig)
              WHERE NOT EXISTS (SELECT 1 FROM fn WHERE fn.sig = x.sig AND fn.auth_x))
     UNION ALL

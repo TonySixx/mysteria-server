@@ -248,14 +248,98 @@ SELECT test.check('anon reads the catalogues (card backs, rules, legal versions)
        AND (SELECT count(*) FROM public.legal_documents) = 2);
 RESET ROLE;
 
+-- pack contents are data: card_count, guaranteed_rarity, rarity_distribution
+SELECT test.check('card_packs: seeded as the 1.x name rule (Basic Pack -> rare, Premium Pack -> epic), 3 cards',
+       (SELECT string_agg(name || ':' || card_count || ':' || guaranteed_rarity, ',' ORDER BY id) FROM public.card_packs)
+       = 'Basic Pack:3:rare,Premium Pack:3:epic');
+DO $$
+DECLARE
+    v_old  integer[];
+    v_new  integer[];
+    v_diff integer := 0;
+BEGIN
+    FOR s IN 1..250 LOOP
+        FOR p IN 1..2 LOOP
+            PERFORM setseed(s / 1000.0);
+            SELECT array_agg(g.card_id) INTO v_old FROM public.generate_pack_cards(p, test.u('Neo')) g;
+            PERFORM setseed(s / 1000.0);
+            SELECT array_agg(g.card_id) INTO v_new FROM public._pack_cards(p) g;
+            IF v_old IS DISTINCT FROM v_new OR cardinality(v_new) <> 3 THEN v_diff := v_diff + 1; END IF;
+        END LOOP;
+    END LOOP;
+    PERFORM test.check('pack contents: card for card the same as the 1.x generate_pack_cards (500 seeded packs)',
+                       v_diff = 0, v_diff || ' packs differ');
+END
+$$;
+CREATE TEMP TABLE pack_sample (pack_id int, n int, ord bigint, rarity text);
+DO $$
+BEGIN
+    PERFORM setseed(0.4242);
+    FOR p IN 1..2 LOOP
+        FOR n IN 1..2000 LOOP
+            INSERT INTO pack_sample
+            SELECT p, n, g.ord, c.rarity
+            FROM (SELECT x.card_id, row_number() OVER () AS ord FROM public._pack_cards(p) x) g
+            JOIN public.cards c ON c.id = g.card_id;
+        END LOOP;
+    END LOOP;
+END
+$$;
+SELECT test.check('pack contents: every pack has exactly card_count (3) cards and starts with the guaranteed rarity',
+       (SELECT count(*) = 4000 AND bool_and(k = 3) FROM (SELECT pack_id, n, count(*) AS k FROM pack_sample GROUP BY 1, 2) x)
+       AND NOT EXISTS (SELECT 1 FROM pack_sample s JOIN public.card_packs cp ON cp.id = s.pack_id
+                       WHERE s.ord = 1 AND s.rarity <> cp.guaranteed_rarity));
+SELECT test.check('pack contents: the other cards follow rarity_distribution (each share within 3 points of weight / sum, 4,000 cards per pack)',
+       bool_and(abs(q.share - q.expected) < 0.03),
+       string_agg(q.pack_id || ' ' || q.rarity || ' ' || round(q.share, 3) || '/' || round(q.expected, 3), ', ' ORDER BY q.pack_id, q.rarity))
+FROM (SELECT cp.id AS pack_id, k.key AS rarity, k.value::numeric / t.total AS expected,
+             (SELECT count(*) FROM pack_sample x WHERE x.pack_id = cp.id AND x.ord > 1 AND x.rarity = k.key)::numeric
+             / (SELECT count(*) FROM pack_sample x WHERE x.pack_id = cp.id AND x.ord > 1) AS share
+      FROM public.card_packs cp
+      CROSS JOIN LATERAL jsonb_each_text(cp.rarity_distribution) k
+      CROSS JOIN LATERAL (SELECT sum(v.value::numeric) AS total FROM jsonb_each_text(cp.rarity_distribution) v) t) q;
+UPDATE public.card_packs SET card_count = 5, guaranteed_rarity = NULL WHERE id = 1;
+TRUNCATE pack_sample;
+DO $$
+BEGIN
+    PERFORM setseed(0.77);
+    FOR n IN 1..300 LOOP
+        INSERT INTO pack_sample SELECT 1, n, row_number() OVER (), c.rarity
+        FROM public._pack_cards(1) x JOIN public.cards c ON c.id = x.card_id;
+    END LOOP;
+END
+$$;
+SET ROLE supabase_auth_admin;
+SELECT test.signup20('PackFan');
+RESET ROLE;
+SELECT test.login('PackFan');
+SELECT test.put('pack5', public.buy_pack(1));
+SELECT test.check('pack contents: card_count 5 without a guarantee -> 5 cards from the weights only (300 packs + buy_pack)',
+       (SELECT bool_and(k = 5) FROM (SELECT n, count(*) AS k FROM pack_sample GROUP BY 1) x)
+       AND (SELECT count(*) FROM pack_sample WHERE rarity = 'common') > 0
+       AND jsonb_array_length(test.get('pack5') -> 'cards') = 5);
+UPDATE public.card_packs SET card_count = 3, guaranteed_rarity = 'rare' WHERE id = 1;
+DROP TABLE pack_sample;
+SELECT test.raises('card_packs: card_count 0 is refused', $$UPDATE public.card_packs SET card_count = 0 WHERE id = 1$$, 'card_packs_card_count_range');
+SELECT test.raises('card_packs: an unknown guaranteed rarity is refused', $$UPDATE public.card_packs SET guaranteed_rarity = 'mythic' WHERE id = 1$$, 'card_packs_guaranteed_rarity_valid');
+SELECT test.raises('card_packs: an unknown rarity in the distribution is refused', $$UPDATE public.card_packs SET rarity_distribution = '{"mythic": 5, "rare": 5}' WHERE id = 1$$, 'card_packs_distribution_shape');
+SELECT test.raises('card_packs: a negative or text weight is refused', $$UPDATE public.card_packs SET rarity_distribution = '{"rare": "5", "epic": -1}' WHERE id = 1$$, 'card_packs_distribution_shape');
+SELECT test.raises('card_packs: all weights 0 is refused', $$UPDATE public.card_packs SET rarity_distribution = '{"rare": 0}' WHERE id = 1$$, 'card_packs_distribution_shape');
+SET ROLE anon;
+SELECT test.check('card_packs: anon reads card_count, guaranteed_rarity and rarity_distribution (store odds)',
+       (SELECT count(*) FROM public.card_packs WHERE card_count = 3 AND guaranteed_rarity IS NOT NULL
+                                                 AND rarity_distribution IS NOT NULL) = 2);
+RESET ROLE;
+
 -- gold at the integer limit and a missing wallet (M2): clean error codes, no crash
 SELECT test.raises('_gold_change: past 2,147,483,647 -> gold_limit (not "integer out of range")',
        format($$SELECT public._gold_change(%L, 2147483647, 'admin', 'test')$$, test.u('Neo')), 'gold_limit');
 SELECT test.raises('_gold_change: unknown player -> unknown_player',
        $$SELECT public._gold_change(gen_random_uuid(), 10, 'admin', 'test')$$, 'unknown_player');
 DELETE FROM public.player_currency WHERE player_id = test.u('Minor');
+SELECT test.put('minor_gold', to_jsonb(public._gold_change(test.u('Minor'), 25, 'admin', 'test')));
 SELECT test.check('_gold_change: a player without a wallet gets one instead of an error',
-       public._gold_change(test.u('Minor'), 25, 'admin', 'test') = 25 AND test.gold('Minor') = 25);
+       (test.get('minor_gold'))::int = 25 AND test.gold('Minor') = 25);
 
 -- card back catalogue rules are checked by the database
 SELECT test.raises('card_backs: a malformed unlock rule is refused (count as text)',
@@ -344,18 +428,19 @@ RESET ROLE;
 
 -- Trin: whole-number quantities written as 2.0 are fine; edit the Starter Deck; a
 -- player-made deck named "Starter Deck" (for the a20 rollback selector below)
+SELECT test.put('starter_json', (SELECT jsonb_agg(jsonb_build_object('cardId', s.card_id, 'quantity', s.quantity))
+                                 FROM public.starter_deck_cards() s));
 SELECT test.login('Trin');
 SET ROLE authenticated;
+SELECT test.put('trin_decimals', public.save_deck(NULL, 'Trin decimals',
+       (SELECT jsonb_agg(jsonb_build_object('cardId', c, 'quantity', 2.0)) FROM unnest(ARRAY[1,2,3,4,5,7,8,9,10,11,15,18,32,38,39]) c)));
 SELECT test.check('save_deck: quantity 2.0 is the whole number 2 (accepted)',
-       (SELECT sum(quantity) FROM public.deck_cards WHERE deck_id =
-          (public.save_deck(NULL, 'Trin decimals', (SELECT jsonb_agg(jsonb_build_object('cardId', c, 'quantity', 2.0))
-                                                    FROM unnest(ARRAY[1,2,3,4,5,7,8,9,10,11,15,18,32,38,39]) c)) ->> 'deckId')::uuid) = 30);
+       (SELECT sum(quantity) FROM public.deck_cards WHERE deck_id = (test.get('trin_decimals') ->> 'deckId')::uuid) = 30);
 SELECT test.works('Trin edits the Starter Deck (one card swapped)',
    $$SELECT public.save_deck((SELECT id FROM public.decks WHERE user_id = auth.uid() AND name = 'Starter Deck'), 'Starter Deck',
             (SELECT jsonb_agg(jsonb_build_object('cardId', c, 'quantity', 2)) FROM unnest(ARRAY[5,2,15,38,8,3,32,39,10,9,11,1,45,7,18]) c))$$);
 SELECT test.works('Trin builds an own deck and names it "Starter Deck"',
-   $$SELECT public.save_deck(NULL, 'Starter Deck', (SELECT jsonb_agg(jsonb_build_object('cardId', s.card_id, 'quantity', s.quantity))
-                                                    FROM public.starter_deck_cards() s))$$);
+   $$SELECT public.save_deck(NULL, 'Starter Deck', test.get('starter_json'))$$);
 RESET ROLE;
 -- The optional DELETE of the a20 ROLLBACK block, as a SELECT (same WHERE clause):
 SELECT test.check('a20 rollback selector: only database-created Starter Decks that still hold exactly the Starter cards',
@@ -450,10 +535,8 @@ RESET ROLE;
 SELECT test.check('short game (surrender turn 3): leaver Trin = normal loss (rank -25, losses+1, total+1), no gold',
        test.get('m4') ->> 'rewardBlockedReason' = 'short_game'
        AND test.side(test.get('m4'), 'player2') = 'left_early/true/false/-25/0'
-       AND (SELECT rank, total_games, losses FROM public.profiles WHERE id = test.u('Trin'))
-           = (SELECT split_part(test.get('rec_before_m4') ->> 'trin', '/', 1)::int - 25,
-                     split_part(test.get('rec_before_m4') ->> 'trin', '/', 2)::int + 1,
-                     split_part(test.get('rec_before_m4') ->> 'trin', '/', 4)::int + 1)
+       AND test.record('Trin') = (SELECT concat_ws('/', x[1]::int - 25, x[2]::int + 1, x[3], x[4]::int + 1, x[5])
+                                  FROM (SELECT string_to_array(test.get('rec_before_m4') ->> 'trin', '/') AS x) y)
        AND test.gold('Trin') = (test.get('rec_before_m4') ->> 'trin_gold')::int,
        test.get('m4')::text);
 SELECT test.check('short game: the player who stayed (Neo) gets NOTHING (no rank, no win, no total, no gold)',
@@ -482,7 +565,6 @@ SELECT test.put('rec_before_m8', jsonb_build_object('neo', test.record('Neo'), '
 SET ROLE service_role;
 SELECT test.put('m8', test.match('m-cap-6', 'pvp', 'Neo', 'Trin', 'player1', 'heroDefeated', 12));
 SELECT test.put('m8s', test.match('m-cap-short', 'pvp', 'Neo', 'Trin', 'player2', 'surrender', 1));  -- Neo leaves early
-SELECT test.put('m9', test.match('m-other', 'pvp', 'Neo', 'Alice', 'player1', 'heroDefeated', 12));
 RESET ROLE;
 SELECT test.check('6th game within 24 h counts for NOBODY (same_opponent_cap): no rank, no stats, no gold',
        test.get('m8') ->> 'rewardBlockedReason' = 'same_opponent_cap'
@@ -496,7 +578,11 @@ SELECT test.check('leaving early stays a loss even when the pair is capped (shor
        AND test.side(test.get('m8s'), 'player1') = 'left_early/true/false/-25/0'
        AND test.side(test.get('m8s'), 'player2') = 'opponent_left_early/false/false/0/0'
        AND split_part(test.record('Neo'), '/', 1)::int = split_part(test.get('rec_before_m8') ->> 'neo', '/', 1)::int - 25
-       AND test.record('Trin') = test.get('rec_before_m8') ->> 'trin');
+       AND test.record('Trin') = test.get('rec_before_m8') ->> 'trin',
+       test.get('m8s')::text || ' ' || test.record('Neo') || ' <- ' || (test.get('rec_before_m8') ->> 'neo'));
+SET ROLE service_role;
+SELECT test.put('m9', test.match('m-other', 'pvp', 'Neo', 'Alice', 'player1', 'heroDefeated', 12));
+RESET ROLE;
 SELECT test.check('a different opponent is not capped', (test.get('m9') #>> '{player1,gold}')::int = 50);
 SELECT test.check('match_results: counted / rewarded flags per player',
        (SELECT string_agg(game_id || ':' || player1_counted || player1_rewarded || player2_counted || player2_rewarded
@@ -591,6 +677,79 @@ SELECT test.check('ledger adds up to the balance after all of the above (every p
        (SELECT string_agg(p.username, ', ') FROM public.player_currency pc JOIN public.profiles p ON p.id = pc.player_id
          WHERE p.created_at > now() - interval '1 hour'
            AND pc.gold_amount <> (SELECT COALESCE(sum(delta), 0) FROM public.gold_transactions g WHERE g.player_id = pc.player_id)));
+
+-- an AI result without a deck for the AI side (the engine sends player2Deck = null)
+SET ROLE service_role;
+SELECT test.check('record_match_result accepts NULL decks (AI game, player2 deck null)',
+       (public.record_match_result('ai-null-deck', 'ai', test.u('Trin'), NULL, 'player1', 'heroDefeated', 9, 120,
+                                   'easy', NULL, NULL) ->> 'gameId') = 'ai-null-deck');
+RESET ROLE;
+
+-- ---- the player's own match history (2.0 profile screen) ----
+SELECT test.login('Neo');
+SET ROLE authenticated;
+SELECT test.put('hist1', public.get_my_match_history(1, 5));
+SELECT test.put('hist2', public.get_my_match_history(2, 5));
+SELECT test.put('hist_all', public.get_my_match_history(1, 1000));
+RESET ROLE;
+SELECT test.check('match history: total = all of Neo''s recorded games; pages of 5, newest first, no overlap; size capped at 50',
+       (test.get('hist1') ->> 'total')::int = (SELECT count(*) FROM public.match_results WHERE test.u('Neo') IN (player1_id, player2_id))
+       AND jsonb_array_length(test.get('hist1') -> 'games') = 5 AND jsonb_array_length(test.get('hist2') -> 'games') = 5
+       AND (test.get('hist1') #>> '{games,4,playedAt}')::timestamptz >= (test.get('hist2') #>> '{games,0,playedAt}')::timestamptz
+       AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(test.get('hist1') -> 'games') a
+                        JOIN jsonb_array_elements(test.get('hist2') -> 'games') b ON a ->> 'gameId' = b ->> 'gameId')
+       AND (test.get('hist_all') ->> 'size')::int = 50,
+       (test.get('hist1') ->> 'total'));
+SELECT test.check('match history: only Neo''s own games (none of another pair, e.g. BadMeta vs Weird)',
+       NOT EXISTS (SELECT 1 FROM jsonb_array_elements(test.get('hist_all') -> 'games') g
+                   WHERE NOT EXISTS (SELECT 1 FROM public.match_results m
+                                      WHERE m.game_id = g ->> 'gameId' AND test.u('Neo') IN (m.player1_id, m.player2_id)))
+       AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(test.get('hist_all') -> 'games') g WHERE g ->> 'gameId' = 'm-huge'));
+SELECT test.check('match history: a short game Neo''s opponent left -> win that did not count (opponent_left_early), opponent name + hero',
+       (SELECT g ->> 'result' = 'win' AND g ->> 'rewardBlockedReason' = 'opponent_left_early'
+               AND g ->> 'excludedReason' = 'short_game' AND NOT (g ->> 'countsForRewards')::boolean
+               AND NOT (g ->> 'countsForStats')::boolean AND (g ->> 'rankDelta')::int = 0 AND (g ->> 'gold')::int = 0
+               AND g ->> 'opponentUsername' = 'Trinity' AND g ->> 'endReason' = 'surrender' AND (g ->> 'turns')::int = 3
+               AND (g ->> 'heroId')::int = 6
+               AND (g ->> 'opponentHeroId')::int = (SELECT hero_id FROM public.profiles WHERE id = test.u('Trin'))
+          FROM jsonb_array_elements(test.get('hist_all') -> 'games') g WHERE g ->> 'gameId' = 'm-short-1'),
+       (SELECT g::text FROM jsonb_array_elements(test.get('hist_all') -> 'games') g WHERE g ->> 'gameId' = 'm-short-1'));
+SELECT test.check('match history: a normal PvP win and an AI game (no opponent, difficulty, gold)',
+       (SELECT g ->> 'result' = 'win' AND (g ->> 'rankDelta')::int = 25 AND (g ->> 'gold')::int = 50
+               AND (g ->> 'countsForRewards')::boolean AND g -> 'rewardBlockedReason' = 'null'::jsonb
+          FROM jsonb_array_elements(test.get('hist_all') -> 'games') g WHERE g ->> 'gameId' = 'm-win-1')
+       AND (SELECT g ->> 'mode' = 'ai' AND g ->> 'aiDifficulty' = 'hard' AND g -> 'opponentUsername' = 'null'::jsonb
+               AND g -> 'opponentId' = 'null'::jsonb AND (g ->> 'gold')::int = 40 AND g ->> 'result' = 'win'
+          FROM jsonb_array_elements(test.get('hist_all') -> 'games') g WHERE g ->> 'gameId' = 'ai-hard-win')
+       AND (SELECT g ->> 'result' = 'draw' FROM jsonb_array_elements(test.get('hist_all') -> 'games') g
+             WHERE g ->> 'gameId' = 'm-draw-1'));
+SELECT test.login('Trin');
+SET ROLE authenticated;
+SELECT test.check('match history: the opponent sees the same game from their side (loss, left_early)',
+       (public.get_my_match_history(1, 50) -> 'games')
+       @> '[{"gameId": "m-short-1", "result": "loss", "rewardBlockedReason": "left_early", "countsForStats": true}]');
+RESET ROLE;
+SELECT test.login('Neo');
+SET ROLE authenticated;
+SELECT test.check('match history: a player''s private data of the opponent is not in it (no gold/rank of the other side)',
+       NOT EXISTS (SELECT 1 FROM jsonb_array_elements(public.get_my_match_history(1, 50) -> 'games') g
+                   WHERE g ?| ARRAY['opponentGold', 'opponentRank', 'summary', 'player1', 'player2']));
+RESET ROLE;
+SELECT test.logout();
+SET ROLE authenticated;
+SELECT test.raises('match history: not signed in -> not_signed_in', $$SELECT public.get_my_match_history()$$, 'not_signed_in');
+RESET ROLE;
+SET ROLE anon;
+SELECT test.raises('match history: anon cannot call it', $$SELECT public.get_my_match_history()$$, '42501');
+RESET ROLE;
+SET ROLE supabase_auth_admin;
+SELECT test.signup20('NoGames');
+RESET ROLE;
+SELECT test.login('NoGames');
+SET ROLE authenticated;
+SELECT test.check('match history: a player without games gets total 0 and an empty list',
+       public.get_my_match_history() = '{"page": 1, "size": 20, "total": 0, "games": []}'::jsonb);
+RESET ROLE;
 
 -- =============================================================================
 -- H. Challenges

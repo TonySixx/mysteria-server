@@ -49,7 +49,10 @@
 --      acceptance). If the active deck is not playable the Starter Deck list is
 --      used instead.
 --   6. admin_adjust_gold / grant_card_back: for the owner and support.
---   All functions in this file are for the game server (service_role) only.
+--   7. get_my_match_history(page, size): the signed-in player's own games (PvP and
+--      AI), newest first, for the 2.0 profile screen - what they got from each
+--      game and why a game did not count. Read-only; open to players now.
+--   All other functions in this file are for the game server (service_role) only.
 --
 -- WHAT THE OLD CLIENT / 1.x SERVER NOTICE
 --   Nothing. The 1.x server keeps inserting game_history rows with a winner.
@@ -181,6 +184,9 @@ COMMENT ON TABLE public.match_results IS
 CREATE INDEX IF NOT EXISTS match_results_player1_idx ON public.match_results (player1_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS match_results_player2_idx ON public.match_results (player2_id, created_at DESC)
     WHERE player2_id IS NOT NULL;
+-- the hero each player had when the result was recorded (match history)
+ALTER TABLE public.match_results ADD COLUMN IF NOT EXISTS player1_hero_id integer;
+ALTER TABLE public.match_results ADD COLUMN IF NOT EXISTS player2_hero_id integer;
 COMMENT ON COLUMN public.match_results.reward_block_reason IS
     'Why the game did not count normally (decided once per game): short_game, '
     'same_opponent_cap, ai_daily_cap; NULL = counted normally.';
@@ -433,9 +439,11 @@ BEGIN
 
     -- ---- idempotency: the primary key is the lock ---------------------------
     INSERT INTO public.match_results (game_id, mode, player1_id, player2_id, ai_difficulty, outcome,
-                                      end_reason, turns, duration_seconds)
+                                      end_reason, turns, duration_seconds, player1_hero_id, player2_hero_id)
     VALUES (p_game_id, p_mode, p_player1, p_player2, CASE WHEN v_is_ai THEN p_ai_difficulty END,
-            p_outcome, p_end_reason, p_turns, p_duration_seconds)
+            p_outcome, p_end_reason, p_turns, p_duration_seconds,
+            (SELECT p.hero_id FROM public.profiles p WHERE p.id = p_player1),
+            (SELECT p.hero_id FROM public.profiles p WHERE p.id = p_player2))
     ON CONFLICT (game_id) DO NOTHING;
     IF NOT FOUND THEN
         SELECT m.summary INTO v_summary FROM public.match_results m WHERE m.game_id = p_game_id;
@@ -689,8 +697,78 @@ END;
 $fn$;
 
 -- -----------------------------------------------------------------------------
--- Function privileges: service_role only
+-- 7. get_my_match_history (2.0 client, signed-in player; own games only)
 -- -----------------------------------------------------------------------------
+-- get_my_match_history(p_page = 1, p_size = 20; at most 50 per page) ->
+--   { page, size, total,
+--     games: [ { gameId, playedAt, mode: 'pvp'|'ai', aiDifficulty: null|'easy'|'medium'|'hard',
+--                opponentId, opponentUsername, opponentHeroId,        (null in AI games)
+--                heroId,                                              (own hero)
+--                result: 'win'|'loss'|'draw', endReason: 'heroDefeated'|'surrender'|'disconnect',
+--                turns, durationSeconds,
+--                rankBefore, rankAfter, rankDelta, gold,
+--                countsForStats, countsForRewards,
+--                rewardBlockedReason: null|'left_early'|'opponent_left_early'
+--                                     |'same_opponent_cap'|'ai_daily_cap',   (this player)
+--                excludedReason: null|'short_game'|'same_opponent_cap'|'ai_daily_cap',  (the game)
+--                unlockedCardBacks: [ { id, slug, name, rarity } ] } ] }
+-- Only the caller's games (from the login); of the opponent only the public
+-- username and hero. Heroes are the ones the players had when the result was
+-- recorded. Errors: not_signed_in.
+CREATE OR REPLACE FUNCTION public.get_my_match_history(p_page integer DEFAULT 1, p_size integer DEFAULT 20)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+DECLARE
+    v_uid   uuid := public._require_uid();
+    v_size  integer := LEAST(GREATEST(COALESCE(p_size, 20), 1), 50);
+    v_page  integer := GREATEST(COALESCE(p_page, 1), 1);
+    v_total bigint;
+    v_games jsonb;
+BEGIN
+    SELECT count(*) INTO v_total FROM public.match_results m WHERE v_uid IN (m.player1_id, m.player2_id);
+
+    SELECT COALESCE(jsonb_agg(x.game ORDER BY x.created_at DESC, x.game_id), '[]'::jsonb) INTO v_games
+    FROM (
+        SELECT m.created_at, m.game_id,
+               jsonb_build_object(
+                   'gameId', m.game_id, 'playedAt', m.created_at, 'mode', m.mode,
+                   'aiDifficulty', m.ai_difficulty,
+                   'opponentId', o.id, 'opponentUsername', o.username,
+                   'opponentHeroId', CASE WHEN me.s = 1 THEN m.player2_hero_id ELSE m.player1_hero_id END,
+                   'heroId', CASE WHEN me.s = 1 THEN m.player1_hero_id ELSE m.player2_hero_id END,
+                   'result', CASE WHEN m.outcome = 'draw' THEN 'draw'
+                                  WHEN m.outcome = 'player' || me.s THEN 'win' ELSE 'loss' END,
+                   'endReason', m.end_reason, 'turns', m.turns, 'durationSeconds', m.duration_seconds,
+                   'rankBefore', side.v -> 'rankBefore', 'rankAfter', side.v -> 'rankAfter',
+                   'rankDelta', side.v -> 'rankDelta', 'gold', COALESCE(side.v -> 'gold', '0'::jsonb),
+                   'countsForStats', CASE WHEN me.s = 1 THEN m.player1_counted ELSE m.player2_counted END,
+                   'countsForRewards', CASE WHEN me.s = 1 THEN m.player1_rewarded ELSE m.player2_rewarded END,
+                   'rewardBlockedReason', side.v -> 'rewardBlockedReason',
+                   'excludedReason', m.reward_block_reason,
+                   'unlockedCardBacks', COALESCE(side.v -> 'unlockedCardBacks', '[]'::jsonb)) AS game
+        FROM public.match_results m
+        CROSS JOIN LATERAL (SELECT CASE WHEN m.player1_id = v_uid THEN 1 ELSE 2 END AS s) me
+        CROSS JOIN LATERAL (SELECT m.summary -> ('player' || me.s) AS v) side
+        LEFT JOIN public.profiles o
+               ON o.id = CASE WHEN me.s = 1 THEN m.player2_id ELSE m.player1_id END
+        WHERE v_uid IN (m.player1_id, m.player2_id)
+        ORDER BY m.created_at DESC, m.game_id
+        LIMIT v_size OFFSET (v_page - 1)::bigint * v_size
+    ) x;
+
+    RETURN jsonb_build_object('page', v_page, 'size', v_size, 'total', v_total, 'games', v_games);
+END;
+$fn$;
+
+-- -----------------------------------------------------------------------------
+-- Function privileges: service_role only (get_my_match_history: players)
+-- -----------------------------------------------------------------------------
+REVOKE ALL ON FUNCTION public.get_my_match_history(integer, integer)         FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.get_my_match_history(integer, integer)      TO authenticated;
 REVOKE ALL ON FUNCTION public._rule(text)                                   FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public._add_capped(integer, integer)                 FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public._apply_challenge_progress(uuid, text, boolean) FROM PUBLIC, anon, authenticated, service_role;
@@ -735,7 +813,13 @@ SELECT 'server functions: service_role only',
        AND NOT has_function_privilege('authenticated', 'public.record_match_result(text,text,uuid,uuid,text,text,integer,integer,text,jsonb,jsonb)', 'EXECUTE')
        AND NOT has_function_privilege('anon', 'public.get_match_loadout(uuid)', 'EXECUTE')
        AND NOT has_function_privilege('authenticated', 'public.get_match_loadout(uuid)', 'EXECUTE')
-       AND NOT has_function_privilege('authenticated', 'public.admin_adjust_gold(uuid,integer,text)', 'EXECUTE'), NULL;
+       AND NOT has_function_privilege('authenticated', 'public.admin_adjust_gold(uuid,integer,text)', 'EXECUTE'), NULL
+UNION ALL
+SELECT 'get_my_match_history: signed-in players only (own games), never anon',
+       has_function_privilege('authenticated', 'public.get_my_match_history(integer,integer)', 'EXECUTE')
+       AND NOT has_function_privilege('anon', 'public.get_my_match_history(integer,integer)', 'EXECUTE')
+       AND (SELECT p.prosecdef AND array_to_string(p.proconfig, ',') LIKE '%search_path=""%'
+            FROM pg_proc p WHERE p.oid = 'public.get_my_match_history(integer,integer)'::regprocedure), NULL;
 
 
 -- =============================================================================
@@ -743,6 +827,7 @@ SELECT 'server functions: service_role only',
 -- winner before NOT NULL can be restored.
 -- =============================================================================
 -- BEGIN;
+-- DROP FUNCTION IF EXISTS public.get_my_match_history(integer, integer);
 -- DROP FUNCTION IF EXISTS public.grant_card_back(uuid, integer);
 -- DROP FUNCTION IF EXISTS public.admin_adjust_gold(uuid, integer, text);
 -- DROP FUNCTION IF EXISTS public.get_match_loadout(uuid);
