@@ -20,7 +20,8 @@ function securityHeaders(production) {
     };
 }
 
-function createHttpApp({ corsOrigins, production = false, log = console }) {
+// extend(app): more routes before the 404 handler (tests)
+function createHttpApp({ corsOrigins, production = false, log = console, extend = null }) {
     const allowed = new Set(corsOrigins);
     const app = express();
     app.disable('x-powered-by');
@@ -39,6 +40,8 @@ function createHttpApp({ corsOrigins, production = false, log = console }) {
         res.set('Cache-Control', 'no-store');
         res.json({ status: 'ok', timestamp: new Date().toISOString() });
     });
+
+    if (extend) extend(app);
 
     app.use((req, res) => {
         res.status(404).json({ status: 'error', message: 'Not found' });

@@ -11,7 +11,8 @@ SUPABASE_URL=
 # service_role key (server only; bypasses RLS)
 SUPABASE_SERVICE_KEY=
 # Verification of player access tokens: at least one of the two.
-#   Legacy JWT secret (Project Settings -> API -> JWT secret), at least 32 characters
+#   Legacy JWT secret (Project Settings -> API -> JWT secret), at least 32 characters.
+#   Remove it once the project signs tokens with asymmetric keys only.
 SUPABASE_JWT_SECRET=
 #   and/or the project's signing keys: https://<project>.supabase.co/auth/v1/.well-known/jwks.json
 SUPABASE_JWKS_URL=
@@ -29,8 +30,12 @@ MIN_CLIENT_VERSION=
 LEGAL_TERMS_VERSION=1.0
 
 # --- Hosting ---
-# Number of proxies in front of the server (Render: 1); 0 = use the socket address
+# Number of proxies in front of the server that append the client address to
+# X-Forwarded-For (Render: 1; README "Nasazení"). 0 = use the socket address.
+# Required when NODE_ENV=production.
 TRUST_PROXY=0
 # Folder for match results waiting to be recorded (default ./.data). On Render
 # point it to a persistent disk if one is attached.
 MATCH_QUEUE_DIR=
+# Most results kept in that queue (default 5000); more go to failed-results.jsonl
+MATCH_QUEUE_MAX=

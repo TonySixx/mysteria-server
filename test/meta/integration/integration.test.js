@@ -10,7 +10,7 @@
 //                    release — after b10, b20, b30
 //
 // Environment from run.sh: IT_PHASE, IT_REST_URL, IT_JWT_SECRET, IT_PG_CONTAINER,
-// IT_EXCLUDED_RULES (=enforce once the corrected a60 is on remake-2.0).
+// IT_REST_CONTAINER, IT_EXCLUDED_RULES (=enforce once the corrected a60 is on remake-2.0).
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -26,11 +26,13 @@ const { SignJWT } = require('jose');
 const { loadConfig } = require('../../../meta/config');
 const { createGameServer } = require('../../../meta/app');
 const { FakeGameManager, silentLog } = require('../fakes');
+const { DbError } = require('../../../meta/db');
 
 const PHASE = process.env.IT_PHASE;
 const REST_URL = process.env.IT_REST_URL;
 const SECRET = process.env.IT_JWT_SECRET;
 const PG_CONTAINER = process.env.IT_PG_CONTAINER;
+const REST_CONTAINER = process.env.IT_REST_CONTAINER;
 const EXCLUDED_RULES = process.env.IT_EXCLUDED_RULES === 'enforce'
     ? {} : { todo: 'record_match_result excluded-games fix pending in a60 (coordinator will announce)' };
 
@@ -97,6 +99,29 @@ async function waitForRest(timeoutMs = 30000) {
         await new Promise(resolve => setTimeout(resolve, 500));
     }
 }
+
+// After an outage: postgres accepts connections, then PostgREST is restarted (it
+// would otherwise reconnect on its own back-off schedule), then it answers.
+async function waitForDatabase(timeoutMs = 60000) {
+    const start = Date.now();
+    for (;;) {
+        try {
+            docker('exec', PG_CONTAINER, 'pg_isready', '-U', 'supabase_admin', '-d', 'postgres');
+            sql('select 1');
+            break;
+        } catch (error) {
+            if (Date.now() - start > timeoutMs) throw new Error(`postgres not ready: ${error.message}`);
+            await new Promise(resolve => setTimeout(resolve, 300));
+        }
+    }
+    if (REST_CONTAINER) docker('restart', '-t', '1', REST_CONTAINER);
+    await waitForRest(Math.max(5000, timeoutMs - (Date.now() - start)));
+}
+
+const historyRows = async userId => {
+    const { count } = await admin.from('game_history').select('id', { count: 'exact', head: true }).eq('player_id', userId);
+    return count;
+};
 
 async function profile(userId) {
     const { data, error } = await admin.from('profiles').select('*').eq('id', userId).single();
@@ -193,6 +218,27 @@ if (PHASE === 'legacy') {
         await env.recorder.record(ai('legacy-ai'));
         assert.equal(await gold(players.alice), goldAi + 40);
     });
+
+    // SECURITY review M-1 at the LEGACY database state: a result an earlier process
+    // already sent to record_match_result (queue entry attemptedV2) may have been paid
+    // there, so it is never written through LEGACY; a never-sent one is, once.
+    test('LEGACY DB (M-1): a queued result once sent to record_match_result is never written through LEGACY', async () => {
+        const goldBefore = await gold(players.alice);
+        const historyBefore = await historyRows(players.alice);
+        const queue = env.recorder.queue;
+        await queue.put({ result: pvp('legacy-attempted'), attemptedV2: true, firstQueuedAt: Date.now() });
+        await queue.put({ result: pvp('legacy-never-sent'), attemptedV2: false, firstQueuedAt: Date.now() });
+        env.recorder.kick();
+        const start = Date.now();
+        while (queue.has(gameId('legacy-never-sent')) && Date.now() - start < 10000) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        await env.recorder.flush({ all: true });
+        assert.equal(await gold(players.alice), goldBefore + 50, 'only the never-sent result is paid (LEGACY 50 gold)');
+        assert.equal(await historyRows(players.alice), historyBefore + 1);
+        assert.equal(queue.has(gameId('legacy-attempted')), true, 'still queued');
+        await queue.remove(gameId('legacy-attempted'));
+    });
 }
 
 // =============================================================================
@@ -243,6 +289,62 @@ if (PHASE === 'v2') {
         assert.equal(await gold(players.alice), goldAfter);
     });
 
+    // review-meta/attack-recorder.js r3: the first call commits but its answer is lost,
+    // the retry fails, the result is queued; then the probe answers "function not
+    // found" once (PostgREST reloading its schema cache). It must not be paid again
+    // through LEGACY; when the function answers again the replay is a duplicate.
+    test('2.0 DB (M-1, r3): lost answer + one "function not found" probe -> paid exactly once', async () => {
+        const goldBefore = await gold(players.alice);
+        const [rankAlice, rankBob] = [(await profile(players.alice)).rank, (await profile(players.bob)).rank];
+        const historyBefore = await historyRows(players.alice);
+        const late = [];
+        const originalLate = env.recorder.onLateSummary;
+        env.recorder.onLateSummary = (result, summary) => late.push(summary);
+        const rpc = env.db.rpc;
+        let calls = 0;
+        let probeMissing = false;
+        env.db.rpc = async (name, args, options) => {
+            if (name === 'record_match_result' && args.p_mode === 'capability-probe' && probeMissing) {
+                probeMissing = false;
+                throw new DbError('missing', 'PGRST202', 'rpc record_match_result: Could not find the function (PGRST202)', 404);
+            }
+            if (name !== 'record_match_result' || args.p_mode === 'capability-probe') return rpc(name, args, options);
+            calls += 1;
+            if (calls === 1) {
+                await rpc(name, args, options);
+                throw new DbError('transient', '', 'rpc record_match_result: The operation was aborted due to timeout', 0);
+            }
+            throw new DbError('transient', '', 'rpc record_match_result: fetch failed', 0);
+        };
+        try {
+            assert.equal(await env.recorder.record(pvp('v2-r3')), null);
+            assert.equal(env.recorder.pendingCount(), 1);
+            assert.equal(await gold(players.alice), goldBefore + 50, 'the first call committed');
+
+            probeMissing = true;
+            await env.caps.refresh();
+            assert.notEqual(env.caps.state('recordMatchResult'), 'missing');
+            env.recorder.kick();
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            if (env.recorder.flushing) await env.recorder.flushing;
+            assert.equal(await gold(players.alice), goldBefore + 50, 'not paid again');
+            assert.equal((await profile(players.alice)).rank, rankAlice + 25);
+            assert.equal((await profile(players.bob)).rank, Math.max(0, rankBob - 25));
+            assert.equal(await historyRows(players.alice), historyBefore + 1, 'no LEGACY history row');
+            assert.equal(env.recorder.pendingCount(), 1);
+        } finally {
+            env.db.rpc = rpc;
+        }
+        await env.caps.refresh();
+        assert.equal(env.caps.state('recordMatchResult'), 'available');
+        await env.recorder.flush({ all: true });
+        env.recorder.onLateSummary = originalLate;
+        assert.equal(env.recorder.pendingCount(), 0);
+        assert.equal(late.length, 1);
+        assert.equal(late[0].duplicate, true);
+        assert.equal(await gold(players.alice), goldBefore + 50, 'paid exactly once');
+    });
+
     test('2.0 DB: database down -> queued on disk -> recorded when it is back, reward delivered late', async () => {
         const late = [];
         const original = env.recorder.onLateSummary;
@@ -255,11 +357,11 @@ if (PHASE === 'v2') {
             const summary = await env.recorder.record(pvp('v2-down'));
             assert.equal(summary, null);
             assert.equal(env.recorder.pendingCount(), 1);
-            assert.ok(fs.readFileSync(path.join(env.dir, 'pending-results.json'), 'utf8').includes(gameId('v2-down')));
+            assert.ok(fs.readFileSync(path.join(env.dir, 'pending-results.jsonl'), 'utf8').includes(gameId('v2-down')));
         } finally {
             docker('start', PG_CONTAINER);
         }
-        await waitForRest(60000);
+        await waitForDatabase(60000);
         const start = Date.now();
         while (late.length === 0 && Date.now() - start < 30000) {
             env.recorder.kick();

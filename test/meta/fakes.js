@@ -34,13 +34,23 @@ function createFakeSupabase(handlers = {}) {
     const calls = [];
     const wrap = value => (value && typeof value === 'object' && 'status' in value && 'error' in value ? value : ok(value));
 
+    // honours abortSignal like supabase-js: an aborted request answers status 0
     function thenable(execute) {
+        let signal = null;
         return {
-            abortSignal() {
+            abortSignal(value) {
+                signal = value;
                 return this;
             },
             then(resolve, reject) {
-                return Promise.resolve().then(execute).then(resolve, reject);
+                const run = Promise.resolve().then(execute);
+                if (!signal) return run.then(resolve, reject);
+                const aborted = new Promise(done => {
+                    const answer = () => done({ data: null, error: { message: 'AbortError: The operation was aborted due to timeout', code: '' }, status: 0 });
+                    if (signal.aborted) answer();
+                    else signal.addEventListener('abort', answer, { once: true });
+                });
+                return Promise.race([run, aborted]).then(resolve, reject);
             }
         };
     }

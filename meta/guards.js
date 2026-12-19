@@ -12,8 +12,12 @@ const { TokenBucket } = require('./rateLimit');
 const { isExpired } = require('./socketAuth');
 
 // capacity = burst, perSecond = sustained rate
+// game: the largest legal turn is about 28 actions (7 minions, up to 4 of them
+// attacking twice = 11 attacks; about 14 card plays with 0-cost cards and the Coin;
+// hero power; endTurn; a resync). The burst of 40 lets a client send even that turn
+// in one instant, twice in a row within a second; only scripted floods reach it.
 const LIMITS = {
-    game: { capacity: 20, perSecond: 20, events: ['playCard', 'attack', 'useHeroAbility', 'endTurn', 'surrender', 'resync'] },
+    game: { capacity: 40, perSecond: 20, events: ['playCard', 'attack', 'useHeroAbility', 'endTurn', 'surrender', 'resync'] },
     chat: { capacity: 5, perSecond: 0.5, events: ['chatMessage'] },
     emote: { capacity: 5, perSecond: 0.5, events: ['emote'] },
     lobby: { capacity: 3, perSecond: 1, events: ['joinGame', 'cancelSearch', 'startAIGame'] },
@@ -63,10 +67,29 @@ function attachPacketGuards(socket, { now = Date.now, log = console } = {}) {
     let floodStart = now();
     let dropped = 0;
 
+    // true when the socket was disconnected
+    const countDrop = time => {
+        if (time - floodStart > FLOOD_WINDOW_MS) {
+            floodStart = time;
+            dropped = 0;
+        }
+        dropped += 1;
+        if (dropped > FLOOD_LIMIT) {
+            log.warn('[meta] socket disconnected for flooding');
+            socket.disconnect(true);
+            return true;
+        }
+        return false;
+    };
+
     socket.use((packet, next) => {
         const event = packet[0];
-        if (typeof event !== 'string' || event.length > 64) return;   // dropped
         const time = now();
+        // No client sends these: dropped, and counted as flooding (SECURITY review L-1).
+        if (typeof event !== 'string' || event.length > 64) {
+            countDrop(time);
+            return;
+        }
         const group = GROUP_OF_EVENT.get(event) || 'other';
         let bucket = buckets.get(group);
         if (!bucket) {
@@ -85,16 +108,7 @@ function attachPacketGuards(socket, { now = Date.now, log = console } = {}) {
             return;
         }
 
-        if (time - floodStart > FLOOD_WINDOW_MS) {
-            floodStart = time;
-            dropped = 0;
-        }
-        dropped += 1;
-        if (dropped > FLOOD_LIMIT) {
-            log.warn('[meta] socket disconnected for flooding');
-            socket.disconnect(true);
-            return;
-        }
+        if (countDrop(time)) return;
         if (LOBBY_STARTS.has(event) || time - (lastAnswerAt.get(group) ?? -Infinity) >= ANSWER_INTERVAL_MS) {
             lastAnswerAt.set(group, time);
             refuse(socket, event, packet, 'RATE_LIMITED', 'Too many requests. Slow down a little.');

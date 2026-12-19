@@ -4,70 +4,99 @@
 //
 // The server runs against the live database as it is today (none of the 2.0
 // migrations applied) and against the migrated one. Every capability is probed on
-// its own, without side effects, at start-up and again every few minutes, so the
-// server switches over by itself when the owner applies a migration:
+// its own, without side effects, at start-up and again every few minutes:
 //
 //   matchLoadout       rpc get_match_loadout        (nil user -> { ok: false, error: 'profile_missing' })
 //   recordMatchResult  rpc record_match_result      (invalid arguments -> 'invalid_argument', nothing written)
 //   legalAcceptances   table legal_acceptances      (select … limit 1)
 //   legalDocuments     table legal_documents        (select … limit 1)
 //
-// State per capability: 'available' | 'missing' | 'denied' | 'unknown' (not reachable).
-// Only 'available' enables the 2.0 path; 'unknown' makes callers wait or queue.
+// State per capability:
+//   'available' — the 2.0 object answers as expected;
+//   'missing'   — the database has no 2.0 object: the LEGACY (1.x) code path is used;
+//   'denied'    — the object exists but the service role may not use it;
+//   'unknown'   — no reliable answer (database not reachable, an unexpected answer):
+//                 callers queue results and refuse game starts, never guess.
+//
+// 'missing' switches on LEGACY writes, so it is concluded only when it is certain
+// (SECURITY review M-1):
+//   * only from the first MISSING_CONFIRMATIONS definite answers of this process, all
+//     of them "not found" (PGRST202 / PGRST205 …); an answer of any other kind ends
+//     that window for good;
+//   * never after the capability was 'available' once in this process. A later "not
+//     found" (PostgREST reloading its schema cache, a rolled-back migration) makes it
+//     'unknown' and is reported with [ALERT]; LEGACY stays off until a restart;
+//   * a rejected or unexpected answer is 'unknown', never 'missing'.
+// The opposite direction ('missing' -> 'available', the owner applied a migration)
+// is taken at once.
 
 const { DbError } = require('./db');
 
 const NIL_UUID = '00000000-0000-0000-0000-000000000000';
+const MISSING_CONFIRMATIONS = 3;
+
+class UnexpectedAnswer extends Error {}
 
 const PROBES = {
-    async matchLoadout(db) {
-        const data = await db.rpc('get_match_loadout', { p_user_id: NIL_UUID });
+    async matchLoadout(db, timeout) {
+        const data = await db.rpc('get_match_loadout', { p_user_id: NIL_UUID }, { timeout });
         if (!data || typeof data !== 'object' || data.ok !== false) {
-            throw new Error('get_match_loadout answered the probe unexpectedly');
+            throw new UnexpectedAnswer('get_match_loadout answered the probe unexpectedly');
         }
     },
-    async recordMatchResult(db) {
+    async recordMatchResult(db, timeout) {
         try {
             await db.rpc('record_match_result', {
                 p_game_id: '', p_mode: 'capability-probe', p_player1: NIL_UUID, p_player2: null,
                 p_outcome: 'draw', p_end_reason: 'capability-probe', p_turns: 0, p_duration_seconds: 0,
                 p_ai_difficulty: null, p_player1_deck: [], p_player2_deck: []
-            });
+            }, { timeout });
         } catch (error) {
             if (error instanceof DbError && error.kind === 'rejected' && /invalid_argument/.test(error.message)) return;
+            if (error instanceof DbError && error.kind === 'rejected') {
+                throw new UnexpectedAnswer(`record_match_result answered the probe with another error: ${error.message}`);
+            }
             throw error;
         }
-        throw new Error('record_match_result accepted the probe arguments');
+        throw new UnexpectedAnswer('record_match_result ACCEPTED the probe arguments; it must refuse them with invalid_argument');
     },
-    async legalAcceptances(db) {
-        await db.run(db.table('legal_acceptances').select('id').limit(1), 'probe legal_acceptances');
+    async legalAcceptances(db, timeout) {
+        await db.run(db.table('legal_acceptances').select('id').limit(1), 'probe legal_acceptances', { timeout });
     },
-    async legalDocuments(db) {
-        await db.run(db.table('legal_documents').select('version').limit(1), 'probe legal_documents');
+    async legalDocuments(db, timeout) {
+        await db.run(db.table('legal_documents').select('version').limit(1), 'probe legal_documents', { timeout });
     }
 };
 
 const NAMES = Object.keys(PROBES);
 
-function stateOf(error) {
+// What one probe answer says (before the rules above are applied).
+function observe(error) {
     if (!error) return 'available';
     if (error instanceof DbError) {
         if (error.kind === 'missing') return 'missing';
         if (error.kind === 'denied') return 'denied';
-        if (error.kind === 'transient') return 'unknown';
     }
-    // The object exists but answered in an unexpected way: never use it.
-    return 'missing';
+    // transient, rejected, unexpected: no reliable answer
+    return 'unknown';
 }
 
 class Capabilities {
-    constructor(db, { log = console, reprobeMs = 10 * 60 * 1000, unknownRetryMs = 30 * 1000, probeTimeoutMs = 8000 } = {}) {
+    constructor(db, {
+        log = console, reprobeMs = 10 * 60 * 1000, unknownRetryMs = 30 * 1000, confirmRetryMs = 1000,
+        probeTimeoutMs = 5000
+    } = {}) {
         this.db = db;
         this.log = log;
         this.reprobeMs = reprobeMs;
         this.unknownRetryMs = unknownRetryMs;
+        this.confirmRetryMs = confirmRetryMs;
         this.probeTimeoutMs = probeTimeoutMs;
         this.states = Object.fromEntries(NAMES.map(name => [name, 'unknown']));
+        // per capability: seen 'available' in this process; definite answers so far;
+        // whether they were all "not found"
+        this.history = Object.fromEntries(NAMES.map(name => [name, { everAvailable: false, definite: 0, allMissing: true }]));
+        this.alerted = new Set();
         this.refreshing = null;
         this.timer = null;
         this.listeners = [];
@@ -87,6 +116,19 @@ class Capabilities {
 
     anyUnknown() {
         return NAMES.some(name => this.states[name] === 'unknown');
+    }
+
+    // Still collecting "not found" answers before concluding 'missing'.
+    confirming() {
+        return NAMES.some(name => {
+            const h = this.history[name];
+            return this.states[name] === 'unknown' && !h.everAvailable && h.allMissing
+                && h.definite > 0 && h.definite < MISSING_CONFIRMATIONS;
+        });
+    }
+
+    everAvailable(name) {
+        return this.history[name].everAvailable;
     }
 
     onChange(listener) {
@@ -109,10 +151,27 @@ class Capabilities {
         return this.states[name];
     }
 
+    // Start-up: probe until every capability is decided (or the budget is used up).
+    async settle({ budgetMs = 8000 } = {}) {
+        const until = Date.now() + budgetMs;
+        await this.refresh();
+        while ((this.confirming() || this.anyUnknown()) && Date.now() < until) {
+            const delay = this.confirming() ? this.confirmRetryMs : Math.min(2000, this.unknownRetryMs);
+            await new Promise(resolve => {
+                const timer = setTimeout(resolve, Math.max(0, Math.min(delay, until - Date.now())));
+                if (timer.unref) timer.unref();
+            });
+            if (Date.now() >= until) break;
+            await this.refresh();
+        }
+        return this.snapshot();
+    }
+
     start() {
         this.stop();
         const schedule = () => {
-            const delay = this.anyUnknown() ? this.unknownRetryMs : this.reprobeMs;
+            const delay = this.confirming() ? this.confirmRetryMs
+                : this.anyUnknown() ? this.unknownRetryMs : this.reprobeMs;
             this.timer = setTimeout(async () => {
                 await this.refresh().catch(() => {});
                 schedule();
@@ -127,31 +186,66 @@ class Capabilities {
         this.timer = null;
     }
 
+    _alertOnce(key, message) {
+        if (this.alerted.has(key)) return;
+        this.alerted.add(key);
+        this.log.error(`[ALERT] [meta] ${message}`);
+    }
+
+    // The rules from the header comment.
+    _decide(name, observed, error) {
+        const h = this.history[name];
+        const previous = this.states[name];
+        if (observed === 'unknown') {
+            if (error && !(error instanceof DbError && error.kind === 'transient')) {
+                this.log.error(`[meta] capability ${name}: unexpected probe answer (${error.message}); treated as unknown`);
+            }
+            return 'unknown';
+        }
+        h.definite += 1;
+        if (observed !== 'missing') h.allMissing = false;
+        if (observed === 'available') {
+            h.everAvailable = true;
+            this.alerted.delete(`${name}:vanished`);
+            return 'available';
+        }
+        if (observed === 'denied') return 'denied';
+        // observed 'missing'
+        if (h.everAvailable) {
+            this._alertOnce(`${name}:vanished`, `capability ${name} was available and now answers "not found"; `
+                + 'treating it as unknown (results are queued, game starts refused). LEGACY stays off until a restart.');
+            return 'unknown';
+        }
+        if (h.allMissing && h.definite >= MISSING_CONFIRMATIONS) return 'missing';
+        if (h.allMissing) return 'unknown';           // still confirming
+        // "not found" after another kind of definite answer: not certain enough for LEGACY
+        return previous === 'missing' ? 'missing' : 'unknown';
+    }
+
     async _probeAll() {
         const results = await Promise.all(NAMES.map(async name => {
             try {
-                await PROBES[name](this.db);
-                return [name, 'available'];
+                await PROBES[name](this.db, this.probeTimeoutMs);
+                return [name, 'available', null];
             } catch (error) {
-                return [name, stateOf(error)];
+                return [name, observe(error), error];
             }
         }));
         const changes = [];
-        for (const [name, state] of results) {
+        for (const [name, observed, error] of results) {
+            const state = this._decide(name, observed, error);
             if (this.states[name] !== state) changes.push(`${name}: ${this.states[name]} -> ${state}`);
             this.states[name] = state;
+            if (state === 'denied') {
+                this._alertOnce(`${name}:denied`, `the service role may not use ${name}; check the migration grants`);
+            }
         }
         if (changes.length) {
             this.log.info(`[meta] database capabilities: ${changes.join(', ')}`);
-            for (const name of NAMES) {
-                if (this.states[name] === 'denied') {
-                    this.log.error(`[meta] the service role may not use ${name}; check the migration grants`);
-                }
-            }
             for (const listener of this.listeners) listener(this.snapshot());
         }
         return this.snapshot();
     }
 }
 
-module.exports = { Capabilities, CAPABILITY_NAMES: NAMES, NIL_UUID };
+module.exports = { Capabilities, CAPABILITY_NAMES: NAMES, NIL_UUID, MISSING_CONFIRMATIONS };

@@ -230,8 +230,10 @@ its replies.
 
 The number of requests is bounded before they reach the game, by the meta layer
 (`meta/guards.js`, per socket): game actions (`playCard`, `attack`,
-`useHeroAbility`, `endTurn`, `surrender`, `resync`) 20 at once, then 20 per
-second. A request over that limit never reaches the game and gets no reply of its
+`useHeroAbility`, `endTurn`, `surrender`, `resync`) 40 at once, then 20 per
+second — more than the largest legal turn (about 28 actions), so even a client
+that sends a whole queued turn in one instant stays under it (pinned by
+`test/meta-server.test.js`). A request over that limit never reaches the game and gets no reply of its
 own; the sender gets at most one `error { code: 'RATE_LIMITED', message }` per
 second for them, and a socket that keeps flooding is disconnected. A client that
 waits for each reply before sending the next request never reaches the limit.
@@ -365,7 +367,7 @@ Sent once to each human player after the game result has been recorded:
 
 ```jsonc
 { "result": "win" | "loss" | "draw", "gold": 50, "goldBalance": 1234, "message": "You earned 50 gold!",
-  "countsForRewards": true, "rewardBlockedReason": null,        // 'short_game' | 'same_opponent_cap'
+  "countsForStats": true, "countsForRewards": true, "rewardBlockedReason": null,   // codes below
   "rankBefore": 1000, "rankAfter": 1025, "rankDelta": 25,       // PvP only
   "completedChallenges": [ { "challengeId": 2, "challengeName": "Daily Player", "reward": 100 } ],
   "challengeProgress":   [ { "challengeId": 3, "challengeName": "Weekly Champion", "currentProgress": 4, "targetProgress": 10 } ],
@@ -377,12 +379,30 @@ The player's part of the database summary is passed on unchanged
 (`docs/BACKEND-DESIGN.md` §9.3); the server only adds `message` when the
 database has none and `recorded`.
 
+`rewardBlockedReason` (this player; `null` = the game counted normally):
+
+| Code | Meaning for this player | `countsForStats` | `countsForRewards` |
+|---|---|---|---|
+| `left_early` | Left a short game (surrender or disconnect before the minimum turn): a normal **loss** — rank, losses and total games change — but no gold and no challenge/unlock progress. In an AI game nothing changes (AI games never change rank or the win/loss record). | true (PvP only) | false |
+| `opponent_left_early` | The opponent left a short game: **nothing** — no win, no rank, no total games, no gold, no progress. | false | false |
+| `same_opponent_cap` | The pair already had the maximum number of counted games against each other in the window: nothing counts for either player (the game is only kept in the history). | false | false |
+| `ai_daily_cap` | The player already had the maximum number of rewarded AI wins in the window: no gold, no progress. | false (AI) | false |
+
+The numbers (minimum turns, games per pair, AI wins, window) are in `game_rules`
+(`docs/BACKEND-DESIGN.md` §9.4). A short game that ends by a hero's death is a
+normal game. The client should show "did not count" from these codes; `message`
+is only a fallback text. The database summary also names the game's reason at its
+top level (`short_game`, `same_opponent_cap`, `ai_daily_cap`); `rewardEarned`
+carries only the player's own code, which is the one that applies to them.
+
 * **v2** gets it after every game, also when nothing was earned (the client can
   show why: `countsForRewards`, `rewardBlockedReason`). When the result could
   not be recorded yet, it gets `{ result, recorded: false, gold: 0, message,
   completedChallenges: [], challengeProgress: [], unlockedCardBacks: [] }`; the
   result is retried, and when it is recorded later a player who is still online
-  gets `rewardEarned` again with `delayed: true`.
+  gets `rewardEarned` again with `delayed: true` and the `gameId` (at most once
+  per game per server process; a client should also ignore a repeat for a game id
+  it has already shown).
 * **legacy** gets it only when gold was earned or a challenge progressed (as 1.x).
 
 It arrives after the final `gameState` of the game.
@@ -725,8 +745,10 @@ A cause with no visible effect has `targets: []`.
 5. If the player does not return within 30 s, they **lose**: the game ends with
    `reason: 'disconnect'` and the other player wins (the event `gameOver`, a
    final `gameState`, and for a legacy client also the legacy `gameOver`
-   message). The result is recorded like any other game (statistics, rank,
-   rewards; a game left before turn 4 pays no rewards, 7.1). If both players are
+   message). The result is recorded like any other game (7.1): the player who
+   left takes the loss; if they left before the minimum turn (a short game),
+   the loss pays them no rewards and the other player gets nothing at all
+   (`left_early` / `opponent_left_early`, 3.3). If both players are
    gone, the one whose 30 s run out first loses; disconnecting therefore never
    avoids a loss. Repeated disconnect notices for the same player are ignored
    (one timer, one `opponentDisconnected`).
@@ -799,11 +821,19 @@ The server records every game exactly once (also a repeated end, a double
 disconnect or a retry are one record), through the injected `matchRecorder`
 (section 12): mode, both accounts, outcome `player1` / `player2` / `draw`,
 `endReason`, `turns` (= `turnNumber`), duration, AI difficulty and both decks.
-What it pays is decided by the database (`docs/BACKEND-DESIGN.md` §9.3–9.4), for
-example: a game ended by `surrender` or `disconnect` before turn 4 changes
-statistics and rank but pays no rewards (`rewardBlockedReason: 'short_game'`); a
-pair of players is rewarded for at most 5 games against each other per 24 h
-(`'same_opponent_cap'`); AI games never change rank.
+What it pays is decided by the database (`docs/BACKEND-DESIGN.md` §9.3–9.4; the
+numbers below are the `game_rules` defaults):
+
+* a game ended by `surrender` or `disconnect` before turn 4 (short game): the
+  player who left takes a normal loss (rank, losses, total games) without gold or
+  progress (`left_early`); the other player gets **nothing** — no win, no rank,
+  no gold (`opponent_left_early`). A short game that ends by a hero's death is a
+  normal game;
+* a pair of players counts for at most 5 games against each other per 24 h;
+  after that nothing counts for either side, the game is only kept in the history
+  (`same_opponent_cap`);
+* at most 20 rewarded AI wins per player per rolling 24 h (`ai_daily_cap`);
+* AI games never change rank.
 
 ---
 

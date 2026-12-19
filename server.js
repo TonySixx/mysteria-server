@@ -6,6 +6,10 @@
 
 require('dotenv').config();
 
+// Last net: the engine and the meta layer handle their own promises; anything that
+// still escapes is logged instead of going unnoticed.
+process.on('unhandledRejection', reason => console.error('[server] unhandled rejection', reason));
+
 const { createClient } = require('@supabase/supabase-js');
 const { loadConfig, ConfigError } = require('./meta/config');
 const { createGameServer } = require('./meta/app');
