@@ -33,6 +33,35 @@ function cloneGameState(state) {
     return newState;
 }
 
+// Jednotka, která podle své schopnosti nikdy neútočí („Cannot attack", Ancient Guardian)
+// (věta „Cannot attack“ bez dalšího upřesnění; „Cannot attack the turn it is played“ ne)
+const neverAttacks = unit => /(^|[.,;]\s*)cannot attack\s*(\.|$)/i.test(unit?.effect || '');
+
+const attackRefusal = (code, message) => ({ code, message });
+
+// Proč jednotka hráče teď nemůže útočit (na nic); null = může. Stejná funkce
+// rozhoduje v enginu i v nápovědě attackReady (game/playerView.js).
+function getAttackerError(state, playerIndex, attackerIndex) {
+    const attacker = state.players[playerIndex]?.field[attackerIndex];
+    if (!attacker) return attackRefusal('INVALID_REQUEST', 'Unit does not exist!');
+    if (neverAttacks(attacker)) return attackRefusal('UNIT_CANNOT_ATTACK', 'This unit cannot attack!');
+    if (attacker.frozen) return attackRefusal('UNIT_FROZEN', 'Frozen unit cannot attack!');
+    if (attacker.hasAttacked) return attackRefusal('UNIT_CANNOT_ATTACK', 'This unit has already attacked this turn!');
+    return null;
+}
+
+// Proč by engine útok odmítl; null = přijme. { code, message }
+function getAttackError(state, playerIndex, attackerIndex, targetIndex, isHeroAttack) {
+    const attackerError = getAttackerError(state, playerIndex, attackerIndex);
+    if (attackerError) return attackerError;
+    const defenders = state.players[1 - playerIndex].field;
+    if (defenders.some(unit => unit && unit.hasTaunt)) {
+        if (isHeroAttack) return attackRefusal('TAUNT_BLOCKS', 'Cannot attack hero while there is a Taunt unit on the field!');
+        if (!defenders[targetIndex]?.hasTaunt) return attackRefusal('TAUNT_BLOCKS', 'You must attack the Taunt unit first!');
+    }
+    return null;
+}
+
 function attack(attackerIndex, targetIndex, isHeroAttack) {
     return (state) => {
         debugLog('Začátek útoku:', {
@@ -56,7 +85,13 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
             frozen: attacker?.frozen
         });
 
-        // Kontroly
+        // Kontroly (stejné jako getAttackError)
+        if (attacker && neverAttacks(attacker)) {
+            return {
+                ...newState,
+                notification: { message: 'This unit cannot attack!', code: 'UNIT_CANNOT_ATTACK', forPlayer: attackerPlayerIndex }
+            };
+        }
         if (!attacker) {
             debugLog('Chyba: Útočník neexistuje');
             return { 
@@ -1199,5 +1234,8 @@ function handleCombat(attacker, defender, state, attackerPlayerIndex) {
 
 module.exports = {
     attack,
-    handleCombat
+    handleCombat,
+    getAttackError,
+    getAttackerError,
+    neverAttacks
 };

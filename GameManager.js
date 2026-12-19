@@ -21,9 +21,6 @@ const CHAT_MAX_LENGTH = 200;
 // Nejkratší odstup odpovědí jednomu hráči na resync a na odmítnuté žádosti (ms)
 const REPLY_INTERVAL = 250;
 
-// Nejvíc odpovědí na žádosti v jedné zprávě (při zahlcení se starší zahodí)
-const MAX_REPLIES = 20;
-
 // Verze protokolu klienta 2.0 (posílá ji v handshake: auth.protocolVersion)
 const PROTOCOL_V2 = 2;
 
@@ -83,7 +80,11 @@ const PRESENCE_INTERVAL = 500;
 const presenceView = player => ({ id: player.id, username: player.username, rank: player.rank, status: player.status });
 
 // Schránka jednoho hráče: co dostane s nejbližším stavem hry, a to jen jednou
-const createOutbox = () => ({ replies: [], notification: null, legacyNotification: null, answerPending: false });
+// emotes: limit emocí místa u stolu (při návratu do hry se nenuluje)
+const createOutbox = () => ({
+    replies: [], notification: null, legacyNotification: null, answerPending: false,
+    emotes: { tokens: EMOTE_BURST, at: Date.now() }
+});
 
 class GameManager {
     /**
@@ -104,6 +105,7 @@ class GameManager {
         this.userGames = new Map(); // userId -> gameId, jen dokud hra běží: jeden účet hraje nejvýš jednu hru
         this.queue = new Map(); // userId -> { socket, userId, loadout }: hráči, kteří hledají soupeře
         this.pendingJoins = new Map(); // socket.id -> { userId }: žádost o hru, která čeká na načtení balíčku
+        this.pendingAIStarts = new Map(); // socket.id -> { gameId }: hra proti AI, která se zakládá
         this.onlinePlayers = new Map(); // userId -> { id, username, rank, status, socketIds }
         // Seznam online: co kdo naposled dostal, co se od té doby změnilo, a časovač rozeslání
         this.presenceSent = new Map(); // userId -> { id, username, rank, status }
@@ -221,7 +223,7 @@ class GameManager {
     // První dva různé účty ve frontě, jejichž spojení ještě žije
     takeQueuePair() {
         for (const [userId, entry] of this.queue) {
-            if (!this.isConnected(entry.socket)) this.queue.delete(userId);
+            if (!this.isConnected(entry.socket) || this.hasGame(userId)) this.queue.delete(userId);
         }
         if (this.queue.size < 2) return null;
         const [first, second] = this.queue.values();
@@ -232,18 +234,26 @@ class GameManager {
 
     async startPvPGame(first, second) {
         const gameId = this.generateGameId();
-        // Oba účty se zapíšou hned, aby žádný mezitím nezačal jinou hru
-        for (const entry of [first, second]) this.reserve(entry.userId, entry.socket, gameId);
         try {
+            // Oba účty se zapíšou hned, aby žádný mezitím nezačal jinou hru
+            for (const entry of [first, second]) this.reserve(entry.userId, entry.socket, gameId);
             await this.createGame(first.socket, second.socket, { gameId, loadouts: [first.loadout, second.loadout] });
             return { status: 'joined', gameId };
         } catch (error) {
-            console.error('Hru mezi hráči se nepodařilo založit:', error);
+            if (!error.refusal) console.error('Hru mezi hráči se nepodařilo založit:', error);
             const code = refusalCode(error);
             for (const entry of [first, second]) {
                 this.release(entry.userId, entry.socket, gameId);
+                // Hráč, kvůli kterému hra nevznikla, dostane odmítnutí; druhý hledá dál
+                const innocent = error.userId && error.userId !== entry.userId
+                    && this.isConnected(entry.socket) && !this.hasGame(entry.userId);
+                if (innocent) {
+                    this.queue.set(entry.userId, entry);
+                    if (!this.isLegacy(entry.socket)) entry.socket.emit('joinGameResponse', { status: 'waiting' });
+                } else {
+                    this.refuseJoin(entry.socket, code);
+                }
                 this.updatePlayerStatus(entry.userId, this.statusOf(entry.userId));
-                this.refuseJoin(entry.socket, code);
             }
             return { status: 'error', code };
         }
@@ -287,7 +297,10 @@ class GameManager {
         if (userId) this.updatePlayerStatus(userId, this.statusOf(userId));
     }
 
+    // Účet hraje nejvýš jednu hru: rezervace jiné hry, než kterou má, se odmítne
     reserve(userId, socket, gameId) {
+        const current = userId ? this.userGames.get(userId) : undefined;
+        if (current !== undefined && current !== gameId) throw codedError('already_in_game', 'Player already in game');
         if (userId) this.userGames.set(userId, gameId);
         if (socket) this.playerGameMap.set(socket.id, gameId);
     }
@@ -343,17 +356,23 @@ class GameManager {
         };
     }
 
+    // Chyba nese userId hráče, kvůli kterému hra nevznikne
     playerFromLoadout(socket, loadout, first) {
-        const username = loadout.username || socket.username || 'Player';
-        return this.createPlayer({
-            socket,
-            userId: socket.userId,
-            username,
-            hero: new Hero(username, 30, loadout.hero),
-            deck: this.deckFromLoadout(loadout),
-            cardBack: loadout.cardBack?.slug,
-            first
-        });
+        try {
+            const username = loadout.username || socket.username || 'Player';
+            return this.createPlayer({
+                socket,
+                userId: socket.userId,
+                username,
+                hero: new Hero(username, 30, loadout.hero),
+                deck: this.deckFromLoadout(loadout),
+                cardBack: loadout.cardBack?.slug,
+                first
+            });
+        } catch (error) {
+            error.userId = socket.userId;
+            throw error;
+        }
     }
 
     newGameState(gameId, players, firstPlayer, extra = {}) {
@@ -400,6 +419,11 @@ class GameManager {
         this.setupGameListeners(gameId, player2Socket, 1);
         this.updatePlayerStatus(player1Socket.userId, 'in_game');
         this.updatePlayerStatus(player2Socket.userId, 'in_game');
+        // Kdo se během zakládání odpojil, dostane obvyklých 30 s na návrat (jinak by
+        // hra nikdy neskončila: jeho odpojení už proběhlo)
+        [player1Socket, player2Socket].forEach((socket, index) => {
+            if (!this.isConnected(socket)) this.handleDisconnect(gameId, index, socket);
+        });
 
         // Nejdřív odpověď na joinGame, potom první stav hry
         for (const socket of [player1Socket, player2Socket]) {
@@ -423,6 +447,8 @@ class GameManager {
         } catch (error) {
             // Podrobnosti chyby jen do logu serveru
             if (!error.refusal) console.error('Hru proti AI se nepodařilo založit:', error);
+            // Hráč, který odešel, odpověď nedostane
+            if (error.code === 'cancelled' && error.refusal) return { status: 'cancelled' };
             return this.refuseJoin(socket, refusalCode(error), { ai: true });
         }
     }
@@ -440,6 +466,9 @@ class GameManager {
         const gameId = this.generateGameId();
         // Zapíšeme hned, aby dvojité kliknutí nezaložilo dvě hry
         this.reserve(userId, playerSocket, gameId);
+        // Odpojení během zakládání hru zruší (handleSocketDisconnect)
+        const pending = { gameId };
+        this.pendingAIStarts.set(playerSocket.id, pending);
 
         try {
             const sendChat = message => {
@@ -457,6 +486,12 @@ class GameManager {
                 AIOpponent.create(difficulty, () => this.catalogProvider.getCards(), sendChat),
                 this.loadLoadout(userId)
             ]);
+            // Mezitím se odpojil nebo ho nahradilo jiné spojení: hra nevznikne
+            if (this.pendingAIStarts.get(playerSocket.id) !== pending || !this.isConnected(playerSocket)
+                || (userId && this.userGames.get(userId) !== gameId)) {
+                throw codedError('cancelled', 'Player left while the game was starting');
+            }
+            this.pendingAIStarts.delete(playerSocket.id);
 
             // AI nemá připojení, potřebuje ale stejné rozhraní jako socket hráče
             const aiSocket = { id: `ai-${gameId}`, isAI: true, emit: () => {}, join: () => {}, on: () => {} };
@@ -497,6 +532,7 @@ class GameManager {
 
             return gameId;
         } catch (error) {
+            if (this.pendingAIStarts.get(playerSocket.id) === pending) this.pendingAIStarts.delete(playerSocket.id);
             if (this.games.has(gameId)) this.removeGame(gameId);
             this.release(userId, playerSocket, gameId);
             throw error;
@@ -510,12 +546,19 @@ class GameManager {
         // Socket může být ještě navázaný na předchozí hru (třeba skončenou před chvílí);
         // její listenery odebereme, aby zprávy nešly do dvou her najednou
         this.unbindSocket(socket);
-        const binding = {
-            gameId, playerIndex, socket, listeners: [], replies: new Map(),
-            emotes: { tokens: EMOTE_BURST, at: Date.now() }
-        };
+        const binding = { gameId, playerIndex, socket, listeners: [], replies: new Map() };
         this.bindings.set(socket, binding);
-        const on = (event, listener) => {
+        const on = (event, handler) => {
+            const listener = data => {
+                try {
+                    const result = handler(data);
+                    if (result && typeof result.catch === 'function') {
+                        result.catch(error => console.error(`Chyba při zpracování ${event} ve hře ${gameId}:`, error));
+                    }
+                } catch (error) {
+                    console.error(`Chyba při zpracování ${event} ve hře ${gameId}:`, error);
+                }
+            };
             socket.on(event, listener);
             binding.listeners.push([event, listener]);
         };
@@ -596,11 +639,13 @@ class GameManager {
 
     // Notifikace pro hráče; dostane ji jednou, s nejbližším stavem hry.
     // legacyText je text pro klienta 1.x (null = klient 1.x nic neuvidí).
+    // Čekající (ještě nedoručená) notifikace se nepřepíše: ukáže se ta první; text
+    // každého odmítnutí je i tak v replies.
     notify(gameId, playerIndex, { code = null, text, legacyText = text }) {
         if (playerIndex !== 0 && playerIndex !== 1) return;
         const box = this.outboxFor(gameId, playerIndex);
-        box.notification = { id: ++this.notificationSeq, ...(code ? { code } : {}), text };
-        if (legacyText) box.legacyNotification = legacyText;
+        if (!box.notification) box.notification = { id: ++this.notificationSeq, ...(code ? { code } : {}), text };
+        if (legacyText && !box.legacyNotification) box.legacyNotification = legacyText;
     }
 
     // Notifikaci z enginu vyjme ze stavu hry (jinak by se posílala znovu a znovu)
@@ -625,8 +670,8 @@ class GameManager {
         if (this.isLegacy(socket)) return;
         if (ok && requestId === undefined) return; // úspěch bez čísla žádosti nemá co pojmenovat
         const box = this.outboxFor(game.gameId, playerIndex);
+        // Každá žádost dostane právě jednu odpověď; počet žádostí omezuje meta/guards.js
         box.replies.push(ok ? { requestId, ok: true } : { requestId: requestId ?? null, ok: false, code, text });
-        if (box.replies.length > MAX_REPLIES) box.replies.splice(0, box.replies.length - MAX_REPLIES);
     }
 
     // Do stavu pro hráče doplní obsah jeho schránky a schránku vyprázdní
@@ -731,7 +776,11 @@ class GameManager {
             }
 
             this.deliverOutbox(game, index, playerView);
-            player.socket.emit('gameState', playerView);
+            try {
+                player.socket.emit('gameState', playerView);
+            } catch (error) {
+                console.error(`Stav hry ${gameId} se nepodařilo odeslat:`, error);
+            }
         });
 
         // Vyčistíme combat log zprávy a animace
@@ -1055,7 +1104,8 @@ class GameManager {
 
         // Hru může ukončit i přechod tahu, třeba únava z prázdného balíčku
         if (updatedState.gameOver) {
-            this.finishGame(gameId, updatedState, reply);
+            this.finishGame(gameId, updatedState, reply)
+                .catch(error => console.error(`Konec hry ${gameId} se nepodařilo zpracovat:`, error));
             return;
         }
 
@@ -1080,9 +1130,8 @@ class GameManager {
                 Number.isNaN(requestId) ? 'INVALID_REQUEST' : 'EMOTE_UNKNOWN', { legacySilent: true });
             return;
         }
-        const binding = this.bindings.get(player.socket);
-        if (binding) {
-            const bucket = binding.emotes;
+        {
+            const bucket = this.outboxFor(gameId, playerIndex).emotes;
             const now = Date.now();
             bucket.tokens = Math.min(EMOTE_BURST, bucket.tokens + (now - bucket.at) / EMOTE_REFILL);
             bucket.at = now;
@@ -1166,13 +1215,18 @@ class GameManager {
 
         this.clearDisconnectTimers(game);
         this.releasePlayers(game);
-        this.broadcastGameState(gameId, reply);
 
+        // Odebrání a zápis výsledku začnou dřív než rozeslání konečného stavu: chyba
+        // při odesílání (třeba jednomu socketu) je nesmí přeskočit
         const timer = setTimeout(() => this.removeGame(gameId), this.gameRemoveDelay);
         if (typeof timer.unref === 'function') timer.unref();
-
-        // Zápis běží po odeslání konečného stavu; na jeho dokončení lze počkat
+        // Zápis se dokončí až po odeslání konečného stavu (rewardEarned přijde po něm)
         game.resultRecording = this.recordResult(game);
+        try {
+            this.broadcastGameState(gameId, reply);
+        } catch (error) {
+            console.error(`Konečný stav hry ${gameId} se nepodařilo odeslat:`, error);
+        }
         await game.resultRecording;
     }
 
@@ -1217,11 +1271,18 @@ class GameManager {
         } catch (error) {
             console.error(`Výsledek hry ${game.gameId} se nepodařilo zapsat:`, error);
         }
+        game.rewards = [];
         game.players.forEach((player, index) => {
             if (player.socket.isAI) return;
             const side = summary ? summary[index === 0 ? 'player1' : 'player2'] : null;
             const message = this.rewardMessage(game, index, side);
-            if (message) player.socket.emit('rewardEarned', message);
+            game.rewards[index] = message;
+            if (!message) return;
+            try {
+                player.socket.emit('rewardEarned', message);
+            } catch (error) {
+                console.error(`rewardEarned hry ${game.gameId} se nepodařilo odeslat:`, error);
+            }
         });
         return summary;
     }
@@ -1290,6 +1351,12 @@ class GameManager {
     handleSocketDisconnect(socket) {
         if (!socket) return;
         this.cancelSearch(socket);
+        // Hra proti AI, která se teprve zakládá, nevznikne a účet je hned volný
+        const pendingAI = this.pendingAIStarts.get(socket.id);
+        if (pendingAI) {
+            this.pendingAIStarts.delete(socket.id);
+            this.release(socket.userId, socket, pendingAI.gameId);
+        }
         const binding = this.bindings.get(socket);
         if (binding) this.handleDisconnect(binding.gameId, binding.playerIndex, socket);
         this.removePresence(socket);
@@ -1366,7 +1433,8 @@ class GameManager {
         const info = this.disconnectedPlayers.get(userId);
         const gameId = info ? info.gameId : this.userGames.get(userId);
         const game = gameId && this.games.get(gameId);
-        if (!game || game.gameOver) return false;
+        if (!game) return this.reconnectToFinishedGame(socket, userId, seq);
+        if (game.gameOver) return false;
         const playerIndex = info
             ? info.playerIndex
             : game.players.findIndex(player => !player.socket.isAI && player.userId === userId);
@@ -1402,6 +1470,35 @@ class GameManager {
         return true;
     }
 
+    // Hra skončila, ale ještě je v paměti (gameRemoveDelay): hráč, který se vrací,
+    // dostane konečný stav a odměnu (ty šly na ztracené spojení). Účet se znovu
+    // nerezervuje a listenery se nevážou.
+    reconnectToFinishedGame(socket, userId, seq) {
+        if (!userId) return false;
+        for (const game of this.games.values()) {
+            if (!game.gameOver) continue;
+            const playerIndex = game.players.findIndex(player => !player.socket.isAI && player.userId === userId);
+            if (playerIndex === -1) continue;
+            // Socket z jiné živé hry ne
+            const bound = this.bindings.get(socket);
+            if (bound && bound.gameId !== game.gameId && this.games.get(bound.gameId) && !this.games.get(bound.gameId).gameOver) return false;
+            const oldSocket = game.players[playerIndex].socket;
+            if (oldSocket !== socket) {
+                this.unbindSocket(oldSocket, game.gameId);
+                if (this.playerGameMap.get(oldSocket.id) === game.gameId) this.playerGameMap.delete(oldSocket.id);
+            }
+            // Zápis, který ještě běží, pošle rewardEarned už na nové spojení
+            game.players[playerIndex].socket = socket;
+            const gameState = this.createPlayerView(game, playerIndex);
+            gameState.events = this.eventsSince(game, playerIndex, seq);
+            socket.emit('reconnectedToGame', { gameId: game.gameId, gameState });
+            const reward = game.rewards && game.rewards[playerIndex];
+            if (reward) socket.emit('rewardEarned', reward);
+            return true;
+        }
+        return false;
+    }
+
     getPlayerIndex(gameId, socketId) {
         const game = this.games.get(gameId);
         if (!game) return -1;
@@ -1423,6 +1520,21 @@ class GameManager {
         socket.on('request_online_players', () => {
             socket.emit('online_players_update', this.onlinePlayersList());
         });
+
+        // Spojení se zapíše hned, ještě před načtením profilu: při převzetí relace
+        // (staré spojení skončí těsně před tímto) hráč ze seznamu nezmizí
+        if (userId) {
+            const known = this.onlinePlayers.get(userId) || this.presenceSent.get(userId);
+            if (known) {
+                const entry = this.onlinePlayers.get(userId) || { ...known, socketIds: new Set() };
+                entry.socketIds = entry.socketIds || new Set();
+                entry.socketIds.add(socket.id);
+                entry.socketId = socket.id;
+                entry.status = this.statusOf(userId);
+                this.onlinePlayers.set(userId, entry);
+                this.markPresence(userId);
+            }
+        }
 
         try {
             const profile = await this.profileProvider.get(userId);

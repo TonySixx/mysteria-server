@@ -6,6 +6,7 @@
 
 const { getPlayError, getHeroAbilityError } = require('./gameLogic');
 const { cardTargeting, abilityTargeting, targetingHint } = require('./targeting');
+const { getAttackerError, neverAttacks } = require('./combatLogic');
 const { logForViewer, logSegments } = require('./logHtml');
 
 // Hráč z pohledu viewer: 'self' / 'opponent'
@@ -14,8 +15,6 @@ const sideOf = (index, viewer) => (index === null || index === undefined ? null 
 // Rub karet, když hráč žádný nemá nebo ho nelze načíst (a vždy u AI)
 const DEFAULT_CARD_BACK = 'sanctum-seal';
 
-// Jednotky, které nikdy neútočí
-const NEVER_ATTACKS = new Set(['Ancient Guardian']);
 
 // Jednotka na stole s nápovědou k útoku, kterou spočítá server (klient nehádá):
 // cannotAttack  nikdy neútočí;
@@ -30,14 +29,15 @@ function withoutEngineFields(card) {
     return rest;
 }
 
-function unitView(game, unit, owner) {
+// cannotAttack a attackReady počítá stejná funkce jako engine (combatLogic.getAttackerError)
+function unitView(game, unit, owner, index) {
     const ownersTurn = !game.gameOver && game.currentPlayer === owner;
-    const cannotAttack = NEVER_ATTACKS.has(unit.name);
+    const cannotAttack = neverAttacks(unit);
     return {
         ...withoutEngineFields(unit),
         cannotAttack,
         sleeping: ownersTurn && !cannotAttack && Boolean(unit.hasAttacked) && unit.attackedOnTurn !== game.turnNumber,
-        attackReady: ownersTurn && !cannotAttack && !unit.frozen && !unit.hasAttacked
+        attackReady: ownersTurn && !getAttackerError(game, owner, index)
     };
 }
 
@@ -87,7 +87,7 @@ function createPlayerView(game, playerIndex, { legacy = false } = {}) {
                 playable: ownTurn && !getPlayError(game, playerIndex, index),
                 targeting: targetingHint(game, playerIndex, cardTargeting(card))
             })),
-            field: player.field.map(unit => unitView(game, unit, playerIndex)),
+            field: player.field.map((unit, index) => unitView(game, unit, playerIndex, index)),
             deck: player.deck.length,
             fatigueDamage: player.fatigueDamage || 0,
             cardBack: player.cardBack || DEFAULT_CARD_BACK,
@@ -109,7 +109,7 @@ function createPlayerView(game, playerIndex, { legacy = false } = {}) {
                 name: 'Hidden Card',
                 manaCost: 0
             })),
-            field: opponent.field.map(unit => unitView(game, unit, 1 - playerIndex)),
+            field: opponent.field.map((unit, index) => unitView(game, unit, 1 - playerIndex, index)),
             deckSize: opponent.deck.length,
             fatigueDamage: opponent.fatigueDamage || 0,
             cardBack: opponent.cardBack || DEFAULT_CARD_BACK,

@@ -3,7 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { playCardCommon, useHeroAbility, startNextTurn, getPlayError, getHeroAbilityError, updateAncientColossusManaCost } = require('../game/gameLogic');
-const { attack } = require('../game/combatLogic');
+const { attack, getAttackError } = require('../game/combatLogic');
+const { createPlayerView } = require('../game/playerView');
 const { withRandom } = require('../game/engineUtils');
 const { snapshotCatalog } = require('../game/ai/catalog');
 const { createRandom, getActions, toMove } = require('../game/ai/simulator');
@@ -103,11 +104,12 @@ function candidates(game, viewer, hint, random) {
     return [null, refs[Math.floor(random() * refs.length)]];
 }
 
-test('playable, abilityUsable a validTargets přesně odpovídají tomu, co engine přijme', { timeout: 300000 }, () => {
+test('playable, abilityUsable, validTargets a attackReady přesně odpovídají tomu, co engine přijme', { timeout: 300000 }, () => {
     let checkedCards = 0;
     let playable = 0;
     const accepted = { hero: 0, unit: 0, none: 0, ability: 0 };
     let refused = 0;
+    let attacks = 0;
     const random = createRandom(5);
     playRandomGames(25, 104729, game => {
         const index = game.currentPlayer;
@@ -143,6 +145,20 @@ test('playable, abilityUsable a validTargets přesně odpovídají tomu, co engi
                 }
             }
         });
+        // Útoky: attackReady a getAttackError se shodnou s enginem pro každý cíl
+        const view = createPlayerView(game, index);
+        const enemies = game.players[1 - index].field.length;
+        game.players[index].field.forEach((unit, attackerIndex) => {
+            let anyAccepted = false;
+            for (const [targetIndex, isHero] of [[null, true], ...Array.from({ length: enemies }, (_, i) => [i, false])]) {
+                const next = attack(attackerIndex, targetIndex, isHero)(clone(game));
+                const declared = next.eventLog.entries.some(entry => entry.type === 'attackDeclared');
+                const error = getAttackError(game, index, attackerIndex, targetIndex, isHero);
+                assert.equal(!error, declared, `útok ${unit.name} → ${isHero ? 'hrdina' : targetIndex}: kontrola ${error?.code}, engine ${declared}`);
+                if (declared) { anyAccepted = true; attacks++; }
+            }
+            assert.equal(view.player.field[attackerIndex].attackReady, anyAccepted, `${unit.name}: attackReady`);
+        });
         const abilityError = getHeroAbilityError(game, index);
         const hint = targetingHint(game, index, abilityTargeting(game, index));
         for (const ref of candidates(game, index, hint, random)) {
@@ -155,7 +171,7 @@ test('playable, abilityUsable a validTargets přesně odpovídají tomu, co engi
         }
     });
     assert.ok(checkedCards > 2000 && playable > 300, `${checkedCards} karet, ${playable} hratelných`);
-    assert.ok(accepted.hero > 50 && accepted.unit > 200 && accepted.ability > 100 && refused > 2000, JSON.stringify({ accepted, refused }));
+    assert.ok(accepted.hero > 50 && accepted.unit > 200 && accepted.ability > 100 && refused > 2000 && attacks > 1000, JSON.stringify({ accepted, refused, attacks }));
 });
 
 test('Combat log: barva jména odpovídá místu u stolu, z pohledu hráče 1 prohozená', { timeout: 120000 }, () => {
