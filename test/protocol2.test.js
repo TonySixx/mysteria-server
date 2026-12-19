@@ -241,7 +241,7 @@ test('rewardEarned dostane klient 2.0 vždy, i bez odměny; PvP s rankem', async
     const [won] = alice.of('rewardEarned');
     const [lost] = bob.of('rewardEarned');
     assert.deepEqual([won.result, won.gold, won.recorded], ['win', 50, true]);
-    assert.deepEqual([lost.result, lost.gold, lost.message], ['loss', 0, 'You earned 0 gold!']);
+    assert.deepEqual([lost.result, lost.gold, lost.message], ['loss', 0, 'No gold this time.']);
     for (const key of ['goldBalance', 'countsForRewards', 'rewardBlockedReason', 'rankBefore', 'rankAfter', 'rankDelta',
         'completedChallenges', 'challengeProgress', 'unlockedCardBacks']) assert.ok(key in lost, key);
 });
@@ -424,6 +424,7 @@ test('Stav hry: playable, abilityUsable, připravenost jednotek, únava a ruby k
     assert.deepEqual(view.opponent.field.map(unit => [unit.cannotAttack, unit.sleeping, unit.attackReady]), [[false, false, false]]);
     // U soupeřovy ruky žádné nápovědy
     assert.ok(bob.last().opponent.hand.every(card => !('playable' in card)));
+    assert.ok(!('abilityUsable' in bob.last().opponent.hero) && !('abilityUsable' in view.opponent.hero));
     assert.ok(bob.last().player.hand.every(card => card.playable === false), 'mimo tah nejde hrát nic');
     assert.equal(bob.last().player.hero.abilityUsable, false);
     assert.deepEqual([view.player.cardBack, view.opponent.cardBack], ['sanctum-seal', 'sanctum-seal']);

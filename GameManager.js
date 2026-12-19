@@ -13,6 +13,7 @@ const { EventLog, SIDES } = require('./game/events');
 const { createPlayerView, DEFAULT_CARD_BACK } = require('./game/playerView');
 const requests = require('./game/requests');
 const { createLegacyBackend } = require('./game/backend/legacy');
+const { rewardEarnedPayload } = require('./meta/rewards');
 
 const CHAT_MAX_LENGTH = 200;
 
@@ -809,6 +810,7 @@ class GameManager {
         }
 
         const eventsBefore = game.eventLog.head;
+        const logBefore = this.logLength(game);
         const updatedState = playCardCommon(game, playerIndex, cardIndex, target, destinationIndex);
         const notice = this.takeNotification(updatedState);
         const played = this.playedSince(updatedState, eventsBefore, card);
@@ -816,8 +818,7 @@ class GameManager {
 
         if (!changed) {
             // Engine tah odmítl a nic se nestalo: odpověď jen hráči
-            this.games.set(gameId, updatedState);
-            updatedState.combatLogMessages = [];
+            this.discardRefusal(game, logBefore);
             this.rejectRequest(gameId, playerIndex, requestId, notice?.code || 'INVALID_REQUEST', { text: notice?.text || requests.REJECTIONS.INVALID_REQUEST });
             return;
         }
@@ -862,6 +863,20 @@ class GameManager {
         return animation;
     }
 
+    logLength(game) {
+        return Array.isArray(game.combatLogMessages) ? game.combatLogMessages.length : 0;
+    }
+
+    // Engine žádost odmítl: stav hry zůstane, jaký byl (engine pracoval na kopii, ze
+    // které se nic nepřebírá), jen se zahodí zprávy, které při tom přidal do combat
+    // logu (pole se s kopií sdílí). Zprávy čekající na odeslání zůstanou.
+    discardRefusal(game, logLength) {
+        if (Array.isArray(game.combatLogMessages) && game.combatLogMessages.length > logLength) {
+            game.combatLogMessages.length = logLength;
+        }
+        game.notification = null;
+    }
+
     async handleAttack(gameId, playerIndex, data) {
         const checked = this.checkTurnRequest(gameId, playerIndex, data);
         if (!checked) return;
@@ -888,13 +903,13 @@ class GameManager {
         }
 
         const eventsBefore = game.eventLog.head;
+        const logBefore = this.logLength(game);
         const updatedState = attack(attackerIndex, targetIndex, isHeroTarget, false)(game);
         const notice = this.takeNotification(updatedState);
 
         // Odmítnutý útok (zmražená jednotka, Taunt...) nic nezměnil: odpověď jen hráči
         if (!updatedState.gameOver && updatedState.eventLog.head === eventsBefore) {
-            this.games.set(gameId, updatedState);
-            updatedState.combatLogMessages = [];
+            this.discardRefusal(game, logBefore);
             this.rejectRequest(gameId, playerIndex, requestId, notice?.code || 'INVALID_REQUEST', { text: notice?.text || requests.REJECTIONS.INVALID_REQUEST });
             return;
         }
@@ -935,13 +950,13 @@ class GameManager {
         }
 
         const eventsBefore = game.eventLog.head;
+        const logBefore = this.logLength(game);
         const newState = useHeroAbility(game, playerIndex);
         const notice = this.takeNotification(newState);
 
         // Schopnost se nepoužila: odpověď jen hráči
         if (!newState.gameOver && newState.eventLog.head === eventsBefore) {
-            this.games.set(gameId, newState);
-            newState.combatLogMessages = [];
+            this.discardRefusal(game, logBefore);
             this.rejectRequest(gameId, playerIndex, requestId, notice?.code || 'INVALID_REQUEST', { text: notice?.text || requests.REJECTIONS.INVALID_REQUEST });
             return;
         }
@@ -1158,42 +1173,30 @@ class GameManager {
         return game.winner === playerIndex ? 'win' : 'loss';
     }
 
-    // rewardEarned pro hráče: klient 2.0 ho dostane vždy, klient 1.x jen když něco získal
+    // rewardEarned pro hráče: klient 2.0 ho dostane vždy, klient 1.x jen když něco získal.
+    // Souhrn hráče z databáze jde dál beze změny (meta/rewards.js, stejně jako u
+    // výsledku zapsaného později), doplní se jen čitelná zpráva a recorded.
     rewardMessage(game, playerIndex, side) {
         const legacy = this.isLegacy(game.players[playerIndex].socket);
-        if (!side) {
+        const payload = side ? rewardEarnedPayload({ side }, 'side') : null;
+        if (!payload) {
+            // Zápis se nepovedl nebo čeká ve frontě; pozdější zápis pošle rewardEarned s delayed: true
             if (legacy) return null;
             return {
                 result: this.localResult(game, playerIndex),
                 recorded: false,
                 gold: 0,
-                goldBalance: null,
-                message: 'The result could not be saved.',
-                countsForRewards: false,
-                rewardBlockedReason: null,
+                message: 'Your result could not be saved yet.',
                 completedChallenges: [],
                 challengeProgress: [],
                 unlockedCardBacks: []
             };
         }
-        // Souhrn hráče z databáze jde dál beze změny; doplní se jen text pro klienta 1.x
-        // a chybějící pole, aby měl klient vždy stejný tvar
-        const gold = Number.isFinite(side.gold) ? side.gold : 0;
-        const payload = {
-            result: this.localResult(game, playerIndex),
-            goldBalance: null,
-            countsForRewards: true,
-            rewardBlockedReason: null,
-            completedChallenges: [],
-            challengeProgress: [],
-            unlockedCardBacks: [],
-            ...(game.isAIGame ? {} : { rankBefore: null, rankAfter: null, rankDelta: null }),
-            ...side,
-            gold,
-            recorded: true,
-            message: `You earned ${gold} gold!`
-        };
-        if (legacy && gold <= 0 && payload.completedChallenges.length === 0 && payload.challengeProgress.length === 0) return null;
+        if (typeof payload.result !== 'string') payload.result = this.localResult(game, playerIndex);
+        payload.recorded = true;
+        const gold = Number.isFinite(payload.gold) ? payload.gold : 0;
+        const nothing = gold <= 0 && !(payload.completedChallenges?.length > 0) && !(payload.challengeProgress?.length > 0);
+        if (legacy && nothing) return null;
         return payload;
     }
 
@@ -1223,8 +1226,8 @@ class GameManager {
     // ---------------------------------------------------------------------------
     // Odpojení a návrat
 
-    // Spojení se socketem skončilo (server.js to volat nemusí: handlePlayerConnect
-    // si událost disconnect zaregistruje sám). Volat ho opakovaně nevadí.
+    // Spojení se socketem skončilo (volá meta/app.js při události disconnect).
+    // Volat ho opakovaně nevadí.
     handleSocketDisconnect(socket) {
         if (!socket) return;
         this.cancelSearch(socket);
@@ -1365,7 +1368,6 @@ class GameManager {
         socket.on('request_online_players', () => {
             socket.emit('online_players_update', this.onlinePlayersList());
         });
-        socket.on('disconnect', () => this.handleSocketDisconnect(socket));
 
         try {
             const profile = await this.profileProvider.get(userId);

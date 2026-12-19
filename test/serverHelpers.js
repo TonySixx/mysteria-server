@@ -113,6 +113,12 @@ function createManager(t, backendOptions = {}) {
     manager.supabase = new Proxy({}, { get() { throw new Error('supabase se nemá použít'); } });
     manager.aiPace = 0;
     manager.replyInterval = 0;
+    // Jako meta/app.js: nové spojení ohlásí handlePlayerConnect, konec spojení handleSocketDisconnect
+    const handlePlayerConnect = manager.handlePlayerConnect.bind(manager);
+    manager.handlePlayerConnect = (socket, ...rest) => {
+        socket.on('disconnect', () => manager.handleSocketDisconnect(socket));
+        return handlePlayerConnect(socket, ...rest);
+    };
     return { manager, backend, errors, io };
 }
 
