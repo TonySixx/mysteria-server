@@ -1,6 +1,7 @@
 const { UnitCard, SpellCard, SecretCard } = require('./CardClasses');
 const { random, uniqueId, shuffle, debugLog } = require('./engineUtils');
 const E = require('./events');
+const { sanitizeLogHtml } = require('./logHtml');
 
 // Helper funkce pro přidání combat log zprávy
 function addCombatLogMessage(state, message) {
@@ -8,7 +9,8 @@ function addCombatLogMessage(state, message) {
         state.combatLogMessages = [];
     }
     state.combatLogMessages.push({
-        message,
+        // Jména hráčů a karet v šabloně nesmí projít jako HTML (viz game/logHtml.js)
+        message: sanitizeLogHtml(message),
         timestamp: Date.now()
     });
 }
@@ -184,14 +186,14 @@ function startNextTurn(state, nextPlayer) {
                     returnedUnit.attacksThisTurn = 0;
                     returnedUnit.canAttack = true; // Výchozí hodnota
                     recordControlChanged(newState, returnedUnit, currentOwnerIndex, originalOwnerIndex, 'mirageExpired', false, null);
-                    addCombatLogMessage(newState, `<span class="spell-name">${returnedUnit.name}</span> returned to <span class="${unit.originalOwner === 0 ? 'player-name' : 'enemy-name'}">${originalOwner.username}</span>'s control`);
+                    addCombatLogMessage(newState, `<span class="spell-name">${returnedUnit.name}</span> returned to <span class="${originalOwnerIndex === 0 ? 'player-name' : 'enemy-name'}">${originalOwner.username}</span>'s control`);
                 } else {
                     E.record(newState, 'unitRemoved', newState.eventLog && {
                         unit: E.unitEntity(returnedUnit, currentOwnerIndex),
                         card: E.cardView(returnedUnit, currentOwnerIndex),
                         reason: 'noSpaceToReturn'
                     });
-                    addCombatLogMessage(newState, `<span class="spell-name">${returnedUnit.name}</span> was destroyed - no space on <span class="${unit.originalOwner === 0 ? 'player-name' : 'enemy-name'}">${originalOwner.username}</span>'s board`);
+                    addCombatLogMessage(newState, `<span class="spell-name">${returnedUnit.name}</span> was destroyed - no space on <span class="${originalOwnerIndex === 0 ? 'player-name' : 'enemy-name'}">${originalOwner.username}</span>'s board`);
                 }
             }
         }
@@ -560,7 +562,7 @@ function startNextTurn(state, nextPlayer) {
                 );
                 previousPlayerState.hand.push(fateToken);
                 recordFateTokenCreated(newState, previousPlayer, handOfFate, fateToken);
-                addCombatLogMessage(newState, `<span class="${nextPlayer === 0 ? 'player-name' : 'enemy-name'}">${previousPlayerState.username}'s</span> <span class="spell-name">Hand of Fate</span> was transformed into a <span class="spell-name">Fate Token</span>`);
+                addCombatLogMessage(newState, `<span class="${previousPlayer === 0 ? 'player-name' : 'enemy-name'}">${previousPlayerState.username}'s</span> <span class="spell-name">Hand of Fate</span> was transformed into a <span class="spell-name">Fate Token</span>`);
         }
     }
 
@@ -914,6 +916,47 @@ function getSpellCastError(card, player, opponent) {
         if (!opponent.field.some(unit => unit)) return 'No enemy minions to control!';
     }
     if (card.name === 'Mirror Image' && player.field.length >= 7) return 'Your field is full!';
+    return null;
+}
+
+// Proč kouzlo nejde seslat i s cenou (daň Spell Breaker): { code, text } nebo null
+function getSpellError(card, player, opponent) {
+    const castError = getSpellCastError(card, player, opponent);
+    if (castError) return { code: /full/.test(castError) ? 'BOARD_FULL' : 'NO_VALID_TARGET', text: castError };
+    const extraCost = getSpellTax(opponent);
+    if (player.mana < card.manaCost + extraCost) {
+        return { code: 'NOT_ENOUGH_MANA', text: `Spell costs ${extraCost} more due to enemy Spell Breaker!` };
+    }
+    return null;
+}
+
+// Proč by engine kartu z ruky teď nezahrál: { code, text } nebo null. Stejné
+// kontroly jako playCardCommon, bez změny stavu (nápověda playable v pohledu hráče).
+function getPlayError(state, playerIndex, cardIndex) {
+    const player = state.players[playerIndex];
+    const opponent = state.players[1 - playerIndex];
+    const card = player.hand[cardIndex];
+    if (!card) return { code: 'INVALID_REQUEST', text: 'Invalid request.' };
+    if (card.name === 'Hand of Fate') return null;
+    if (player.mana < card.manaCost) return { code: 'NOT_ENOUGH_MANA', text: 'Not enough mana!' };
+    if (card.type === 'secret') {
+        return player.secrets.some(secret => secret.name === card.name && !secret.isRevealed)
+            ? { code: 'SECRET_ALREADY_ACTIVE', text: 'You already have this secret active!' }
+            : null;
+    }
+    if (card instanceof UnitCard) {
+        return player.field.length >= 7 ? { code: 'BOARD_FULL', text: 'No space on the field!' } : null;
+    }
+    if (card instanceof SpellCard) return getSpellError(card, player, opponent);
+    return null;
+}
+
+// Proč by engine schopnost hrdiny teď nepoužil: { code, text } nebo null
+function getHeroAbilityError(state, playerIndex) {
+    const player = state.players[playerIndex];
+    if (!player.hero || player.hero.hasUsedAbility) return { code: 'ABILITY_ALREADY_USED', text: 'Hero ability already used this turn!' };
+    if (player.mana < player.hero.abilityCost) return { code: 'NOT_ENOUGH_MANA', text: 'Not enough mana!' };
+    if (!(player.hero.id >= 1 && player.hero.id <= 6)) return { code: 'INVALID_REQUEST', text: 'This hero has no ability.' };
     return null;
 }
 
@@ -2596,6 +2639,7 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
             ...newState,
             notification: {
                 message: 'Not enough mana!',
+                code: 'NOT_ENOUGH_MANA',
                 forPlayer: playerIndex
             }
         };
@@ -2609,6 +2653,7 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
                 ...newState,
                 notification: {
                     message: 'You already have this secret active!',
+                    code: 'SECRET_ALREADY_ACTIVE',
                     forPlayer: playerIndex
                 }
             };
@@ -2641,6 +2686,7 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
                 ...newState,
                 notification: {
                     message: 'No space on the field!',
+                    code: 'BOARD_FULL',
                     forPlayer: playerIndex
                 }
             };
@@ -2685,20 +2731,18 @@ function playCardCommon(state, playerIndex, cardIndex, target = null, destinatio
         // Vše ověříme dřív, než hráč zaplatí a než na kouzlo zareagují tajné karty
         // a jednotky. Jinak by nesesílatelné kouzlo stálo manu nebo zdarma
         // posilovalo jednotky, které reagují na seslání.
-        const extraCost = getSpellTax(opponent);
-        let castError = getSpellCastError(card, player, opponent);
-        if (!castError && player.mana < card.manaCost + extraCost) {
-            castError = `Spell costs ${extraCost} more due to enemy Spell Breaker!`;
-        }
+        const castError = getSpellError(card, player, opponent);
         if (castError) {
             return {
                 ...newState,
                 notification: {
-                    message: castError,
+                    message: castError.text,
+                    code: castError.code,
                     forPlayer: playerIndex
                 }
             };
         }
+        const extraCost = getSpellTax(opponent);
 
         // Mana Surge doplňuje manu na maximum, její cena se proto neodečítá
         const manaBefore = player.mana;
@@ -2777,6 +2821,7 @@ function useHeroAbility(state, playerIndex) {
             ...newState,
             notification: {
                 message: 'Hero ability already used this turn!',
+                code: 'ABILITY_ALREADY_USED',
                 forPlayer: playerIndex
             }
         };
@@ -2788,6 +2833,7 @@ function useHeroAbility(state, playerIndex) {
             ...newState,
             notification: {
                 message: 'Not enough mana!',
+                code: 'NOT_ENOUGH_MANA',
                 forPlayer: playerIndex
             }
         };
@@ -2936,7 +2982,9 @@ module.exports = {
     checkAndActivateSecrets,
     updateAncientColossusManaCost,
     getSpellCastError,
-    getSpellTax
+    getSpellTax,
+    getPlayError,
+    getHeroAbilityError
 };
 
 // Přidám novou funkci pro kontrolu a aktivaci tajných karet

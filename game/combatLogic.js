@@ -62,6 +62,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
                 ...newState, 
                 notification: { 
                     message: 'Unit does not exist!',
+                    code: 'INVALID_REQUEST',
                     forPlayer: attackerPlayerIndex 
                 }
             };
@@ -73,6 +74,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
                 ...newState, 
                 notification: { 
                     message: 'Frozen unit cannot attack!',
+                    code: 'UNIT_FROZEN',
                     forPlayer: attackerPlayerIndex 
                 }
             };
@@ -84,6 +86,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
                 ...newState, 
                 notification: { 
                     message: 'This unit has already attacked this turn!',
+                    code: 'UNIT_CANNOT_ATTACK',
                     forPlayer: attackerPlayerIndex 
                 }
             };
@@ -109,6 +112,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
                     ...newState, 
                     notification: { 
                         message: 'Cannot attack hero while there is a Taunt unit on the field!',
+                        code: 'TAUNT_BLOCKS',
                         forPlayer: attackerPlayerIndex 
                     }
                 };
@@ -121,6 +125,7 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
                     ...newState, 
                     notification: { 
                         message: 'You must attack the Taunt unit first!',
+                        code: 'TAUNT_BLOCKS',
                         forPlayer: attackerPlayerIndex 
                     }
                 };
@@ -194,6 +199,9 @@ function attack(attackerIndex, targetIndex, isHeroAttack) {
         // Provedeme útok
         updatedAttacker.hasAttacked = true;
         updatedAttacker.canAttack = false;
+        // Kdy jednotka naposledy opravdu zaútočila: pohled hráče podle toho rozliší
+        // "už útočila" od "v tomto tahu útočit nemůže" (sleeping)
+        updatedAttacker.attackedOnTurn = updatedState.turnNumber || 0;
 
         if (isHeroAttack) {
             const targetHero = updatedState.players[defenderPlayerIndex].hero;
