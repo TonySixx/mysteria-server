@@ -22,7 +22,6 @@ const { createHandshake, attachTokenLifetime } = require('./socketAuth');
 const { attachPacketGuards } = require('./guards');
 const { KeyedLimiter } = require('./rateLimit');
 const { createHttpApp } = require('./http');
-const { createCompatHandlers } = require('./compat');
 const { readLastEventSeq } = require('../game/requests');
 
 const MAX_PACKET_BYTES = 16 * 1024;
@@ -103,12 +102,6 @@ function createGameServer(options) {
         matchRecorder: recorder,
         protocolVersionOf: socket => socket.protocolVersion ?? 1
     });
-    // COMPAT: GameManager on remake-2.0 before the WP-SRV-GAME hooks (joinQueue,
-    // startAIGame, handleSocketDisconnect) are merged. Delete with compat.js.
-    const compat = typeof gameManager.joinQueue === 'function'
-        ? null
-        : createCompatHandlers({ gameManager, providers, log });
-
     io.use(createHandshake({ verifyToken, minClientVersion: config.minClientVersion, now }));
 
     io.on('connection', socket => {
@@ -132,15 +125,12 @@ function createGameServer(options) {
             }
         };
 
-        socket.on('joinGame', guarded('joinGame', data => (compat
-            ? compat.joinGame(socket, data)
-            : gameManager.joinQueue(socket, data))));
-        socket.on('startAIGame', guarded('startAIGame', data => (compat
-            ? compat.startAIGame(socket, data)
-            : gameManager.startAIGame(socket, data))));
+        // GameManager answers every joinGame / startAIGame (joinGameResponse, or the
+        // `error` event for 1.x clients), refusals included.
+        socket.on('joinGame', guarded('joinGame', data => gameManager.joinQueue(socket, data)));
+        socket.on('startAIGame', guarded('startAIGame', data => gameManager.startAIGame(socket, data)));
         socket.on('cancelSearch', guarded('cancelSearch', () => {
-            if (compat) compat.cancelSearch(socket);
-            else gameManager.cancelSearch(socket);
+            gameManager.cancelSearch(socket);
             socket.emit('searchCancelled');
         }));
         socket.on('attemptReconnect', async data => {
@@ -160,19 +150,16 @@ function createGameServer(options) {
             lifetime.clear();
             sessions.release(socket);
             try {
-                if (compat) compat.disconnect(socket);
-                else gameManager.handleSocketDisconnect(socket);
+                gameManager.handleSocketDisconnect(socket);
             } catch (error) {
                 log.error(`[meta] disconnect handling failed: ${error.message}`);
             }
         });
 
-        try {
-            if (compat) compat.connected(socket);
-            else if (typeof gameManager.handlePlayerConnect === 'function') gameManager.handlePlayerConnect(socket, socket.userId);
-        } catch (error) {
-            log.error(`[meta] connect handling failed: ${error.message}`);
-        }
+        // presence + request_online_players (answered to the requester only)
+        Promise.resolve()
+            .then(() => gameManager.handlePlayerConnect(socket, socket.userId))
+            .catch(error => log.error(`[meta] connect handling failed: ${error.message}`));
     });
 
     let listening = false;

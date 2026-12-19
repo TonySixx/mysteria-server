@@ -4,10 +4,28 @@ services:
     env: node
     buildCommand: npm install
     startCommand: node server.js
+    # Values are set in the Render dashboard (README.md, section "Konfigurace").
     envVars:
       - key: NODE_ENV
         value: production
       - key: SUPABASE_URL
         sync: false
-      - key: SUPABASE_KEY
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      # at least one of the two (both during a signing-key rotation)
+      - key: SUPABASE_JWT_SECRET
+        sync: false
+      - key: SUPABASE_JWKS_URL
+        sync: false
+      - key: SUPABASE_JWT_ISSUER
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+      - key: MIN_CLIENT_VERSION
+        sync: false
+      - key: LEGAL_TERMS_VERSION
+        sync: false
+      - key: TRUST_PROXY
+        sync: false
+      - key: MATCH_QUEUE_DIR
         sync: false
