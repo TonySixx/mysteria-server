@@ -6,7 +6,7 @@
 
 const { getPlayError, getHeroAbilityError } = require('./gameLogic');
 const { cardTargeting, abilityTargeting, targetingHint } = require('./targeting');
-const { logForViewer } = require('./logHtml');
+const { logForViewer, logSegments } = require('./logHtml');
 
 // Hráč z pohledu viewer: 'self' / 'opponent'
 const sideOf = (index, viewer) => (index === null || index === undefined ? null : index === viewer ? 'self' : 'opponent');
@@ -41,7 +41,17 @@ function unitView(game, unit, owner) {
     };
 }
 
-function createPlayerView(game, playerIndex) {
+// Zpráva combat logu pro příjemce: klient 1.x HTML (jen <span class="…">),
+// klient 2.0 prostý text a úseky { text, style }, žádné HTML
+function logEntryView(entry, playerIndex, legacy) {
+    const message = logForViewer(entry.message, playerIndex);
+    if (legacy) return { ...entry, message };
+    const { text, segments } = logSegments(message);
+    return { ...entry, message: text, segments };
+}
+
+// legacy: příjemce je klient 1.x (combat log jako HTML)
+function createPlayerView(game, playerIndex, { legacy = false } = {}) {
     const player = game.players[playerIndex];
     const opponent = game.players[1 - playerIndex];
     const ownTurn = !game.gameOver && game.currentPlayer === playerIndex;
@@ -122,7 +132,7 @@ function createPlayerView(game, playerIndex) {
         },
         // Notifikaci a odpověď na žádost doplňuje GameManager (každá jde jen jednou a jen adresátovi)
         notification: null,
-        combatLogMessages: (game.combatLogMessages || []).map(entry => ({ ...entry, message: logForViewer(entry.message, playerIndex) })),
+        combatLogMessages: (game.combatLogMessages || []).map(entry => logEntryView(entry, playerIndex, legacy)),
         animation: game.animation
     };
 }

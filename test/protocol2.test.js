@@ -287,7 +287,7 @@ test('Fronta: účet nehraje sám se sebou ani ve dvou hrách, po konci hry hned
     await manager.joinQueue(createSocket('bob'));
     const refusedAI = await manager.startAIGame(aliceTab1, { difficulty: 'easy' });
     assert.deepEqual(refusedAI, { status: 'error', code: 'already_in_game' });
-    assert.deepEqual(aliceTab1.of('joinGameResponse').at(-1), { status: 'error', code: 'already_in_game', message: 'Player already in game', isAIGame: true });
+    assert.deepEqual(aliceTab1.of('joinGameResponse').at(-1), { status: 'error', code: 'already_in_game', message: 'You are already in a game.', isAIGame: true });
     assert.equal(manager.games.size, 1);
 
     // Po konci hry jde hned hrát dál (dřív až za pět sekund)
@@ -323,24 +323,61 @@ test('Hledání: zrušení během načítání balíčku a odmítnutí podle loa
     assert.equal(legacy.of('error').length, 1);
 });
 
-test('Hráči online: seznam jen tazateli, stav podle hry, staré spojení nesmaže nové', async t => {
-    const { manager, io } = createManager(t);
+// Seznam online, jak ho zná klient 2.0: poslední úplný seznam plus rozdíly
+function presenceModel(socket) {
+    const list = new Map();
+    for (const { event, data } of socket.received()) {
+        if (event === 'online_players_update') {
+            list.clear();
+            data.forEach(player => list.set(player.id, player.status));
+        } else if (event === 'online_players_delta') {
+            data.changed.forEach(player => list.set(player.id, player.status));
+            data.removed.forEach(id => list.delete(id));
+        }
+    }
+    return Object.fromEntries(list);
+}
+
+test('Hráči online: seznam jen tazateli, rozesílá se jen skutečná změna, klient 2.0 dostane rozdíl', async t => {
+    const { manager } = createManager(t);
     const alice = createSocket('alice');
-    const bob = createSocket('bob');
+    const bob = createSocket('bob', { protocolVersion: null });
     await manager.handlePlayerConnect(alice);
     await manager.handlePlayerConnect(bob);
-    const broadcasts = io.emitted.length;
+    const presence = socket => socket.of('online_players_delta').length + socket.of('online_players_update').length;
+    // Klient 2.0 dostává rozdíly, klient 1.x celý seznam
+    assert.deepEqual(alice.of('online_players_delta').at(-1), { changed: [{ id: 'bob', username: 'bob', rank: 1000, status: 'online' }], removed: [] });
+    assert.deepEqual(bob.of('online_players_update').at(-1).map(player => [player.id, player.status]), [['alice', 'online'], ['bob', 'online']]);
+    assert.deepEqual(bob.of('online_players_delta'), []);
+
+    // Žádost o seznam: odpověď jen tazateli
+    const before = [presence(alice), presence(bob)];
     alice.client('request_online_players');
-    assert.equal(io.emitted.length, broadcasts, 'žádost o seznam se nerozesílá všem');
     assert.deepEqual(alice.of('online_players_update').at(-1).map(player => [player.id, player.status]), [['alice', 'online'], ['bob', 'online']]);
-    assert.deepEqual(bob.of('online_players_update'), []);
+    assert.equal(presence(bob), before[1], 'žádost o seznam se nerozesílá');
+    // Zprávy klienta, které dřív spouštěly rozeslání, už nic nerozešlou
+    for (let i = 0; i < 20; i++) {
+        alice.client(i % 2 ? 'gameStarted' : 'gameEnded', 'cokoli');
+    }
+    assert.equal(presence(bob), before[1]);
+
+    // Druhé spojení téhož účtu není změna
+    const aliceTab2 = createSocket('alice');
+    await manager.handlePlayerConnect(aliceTab2);
+    assert.equal(presence(bob), before[1], 'druhé spojení se nerozesílá');
 
     const gameId = await manager.createGame(alice, bob);
     t.after(() => manager.removeGame(gameId));
-    const statuses = () => Object.fromEntries(io.emitted.at(-1).data.map(player => [player.id, player.status]));
-    assert.deepEqual(statuses(), { alice: 'in_game', bob: 'in_game' });
+    assert.deepEqual(presenceModel(alice), { alice: 'in_game', bob: 'in_game' });
+    assert.deepEqual(presenceModel(bob), { alice: 'in_game', bob: 'in_game' });
 
-    // Druhé spojení Alice; to první skončí, Alice zůstane online
+    // Konec jednoho ze dvou spojení: Alice zůstává online, nic se nerozesílá
+    const sent = presence(bob);
+    aliceTab2.drop();
+    assert.ok(manager.onlinePlayers.has('alice'));
+    assert.equal(presence(bob), sent);
+
+    // Návrat z jiného spojení a vzdání
     const aliceAgain = createSocket('alice');
     await manager.handlePlayerConnect(aliceAgain);
     alice.drop();
@@ -348,9 +385,35 @@ test('Hráči online: seznam jen tazateli, stav podle hry, staré spojení nesma
     assert.equal(await manager.handleReconnect(aliceAgain, 'alice', 0), true);
     aliceAgain.client('surrender');
     await sleep(5);
-    assert.deepEqual(statuses(), { alice: 'online', bob: 'online' });
+    assert.deepEqual(presenceModel(aliceAgain), { alice: 'online', bob: 'online' });
+    assert.deepEqual(presenceModel(bob), { alice: 'online', bob: 'online' });
     aliceAgain.drop();
     assert.ok(!manager.onlinePlayers.has('alice'));
+    assert.deepEqual(presenceModel(bob), { bob: 'online' });
+});
+
+test('Hráči online: změny se slučují; hledání a jeho zrušení v jednom intervalu nic nerozešle', async t => {
+    const { manager } = createManager(t);
+    const sockets = ['alice', 'bob', 'carol'].map(id => createSocket(id));
+    for (const socket of sockets) await manager.handlePlayerConnect(socket);
+    const [alice, , carol] = sockets;
+    manager.presenceInterval = 30;
+    const deliveries = () => sockets.reduce((sum, socket) => sum + socket.of('online_players_delta').length, 0);
+    const before = deliveries();
+    for (let i = 0; i < 10; i++) {
+        await manager.joinQueue(carol);
+        manager.cancelSearch(carol);
+    }
+    await sleep(60);
+    assert.equal(deliveries(), before, 'stav se vrátil, není co rozeslat');
+    // Víc změn v jednom intervalu: jedna zpráva na socket
+    await manager.joinQueue(carol);
+    await manager.joinQueue(alice);
+    await sleep(60);
+    assert.equal(deliveries(), before + sockets.length);
+    t.after(() => [...manager.games.keys()].forEach(id => manager.removeGame(id)));
+    assert.deepEqual(sockets[1].of('online_players_delta').at(-1).changed.map(player => [player.id, player.status]),
+        [['carol', 'in_game'], ['alice', 'in_game']]);
 });
 
 test('Návrat do hry: i dřív, než server postřehne konec starého spojení; ne ze socketu jiné živé hry', async t => {
@@ -525,25 +588,40 @@ test('Pozice na stole za koncem znamená konec; kouzlo pozici nepoužívá', asy
     assert.equal(game().eventLog.head, head);
 });
 
-test('Combat log: jméno hráče nikdy jako HTML, barva jména podle toho, kdo se dívá', async t => {
-    const { alice, bob, game, backend } = await startPvP(t, {
-        backend: {}
-    });
-    void backend;
+test('Combat log: klient 2.0 dostane prostý text a úseky, klient 1.x escapované HTML', async t => {
+    const { alice, bob, game } = await startPvP(t, { bob: { protocolVersion: null } });
     const hostile = '<img src=x onerror="alert(1)">&';
-    for (const player of game().players) player.username = player === game().players[0] ? hostile : 'Bob';
+    const spoof = '</span><span class="heal">Bob';
+    game().players[0].username = hostile;
+    game().players[1].username = spoof;
     arm(game, { enemy: [] });
     alice.client('attack', { attackerIndex: 0, targetIndex: null, isHeroTarget: true, requestId: 1 });
-    const aliceLog = alice.last().combatLogMessages.map(entry => entry.message).join('\n');
-    const bobLog = bob.last().combatLogMessages.map(entry => entry.message).join('\n');
-    assert.ok(aliceLog.length > 0);
-    for (const log of [aliceLog, bobLog]) {
-        assert.ok(!log.includes('<img') && !log.includes('onerror="'), log);
-        assert.ok(log.includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;&amp;'), log);
-        assert.deepEqual(log.match(/<[^>]*>/g).filter(tag => !/^<span class="[a-z-]+">$|^<\/span>$/.test(tag)), []);
+    alice.client('endTurn', { requestId: 2 });
+    bob.client('endTurn');
+
+    // Klient 2.0: žádné HTML, jména jako text v úsecích z pohledu příjemce
+    const entries = alice.of('gameState').flatMap(view => view.combatLogMessages);
+    assert.ok(entries.length >= 2);
+    for (const entry of entries) {
+        assert.equal(entry.message, entry.segments.map(segment => segment.text).join(''));
+        const rest = entry.message.split(hostile).join('').split(spoof).join('');
+        assert.ok(!/[<>]|&(amp|lt|gt|quot|#39);/.test(rest), entry.message);
     }
-    assert.match(aliceLog, /<span class="player-name">&lt;img/);
-    assert.match(bobLog, /<span class="enemy-name">&lt;img/);
+    const segments = entries.flatMap(entry => entry.segments);
+    assert.ok(segments.some(segment => segment.text === hostile && segment.style === 'self-name'));
+    assert.ok(segments.some(segment => segment.text.startsWith(spoof) && segment.style === 'opponent-name'));
+    assert.ok(segments.every(segment => segment.style === null || /^[a-z-]+$/.test(segment.style)));
+
+    // Klient 1.x: HTML, ve kterém jsou jen značky ze šablon; jména escapovaná
+    const html = bob.of('gameState').flatMap(view => view.combatLogMessages).map(entry => entry.message);
+    assert.ok(html.length >= 2);
+    for (const message of html) {
+        assert.ok(!message.includes('<img') && !message.includes(spoof), message);
+        assert.deepEqual((message.match(/<[^>]*>/g) || []).filter(tag => !/^<span class="[a-z-]+">$|^<\/span>$/.test(tag)), []);
+    }
+    const log = html.join('\n');
+    assert.ok(log.includes('<span class="enemy-name">&lt;img src=x onerror=&quot;alert(1)&quot;&gt;&amp;</span>'), log);
+    assert.ok(log.includes('<span class="player-name">&lt;/span&gt;&lt;span class=&quot;heal&quot;&gt;Bob'), log);
 });
 
 test('Odložená odpověď na odmítnutí nevyprázdní soupeři combat log konce hry', async t => {
