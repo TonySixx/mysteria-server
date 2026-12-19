@@ -801,11 +801,14 @@ CREATE TABLE heroes (
 -- Přidáme sloupec hero_id do profiles
 ALTER TABLE profiles ADD COLUMN hero_id INTEGER REFERENCES heroes(id) DEFAULT 1;
 
+-- HISTORICAL — 1.x, out of date, not used by 2.0; production differs (see remake-design/handover/cards-prod/REPORT.md).
+-- Current heroes (hero 1 is "Fire Mage" in production) = db/mysteria_backup.sql + db/migrations/20250429_add_new_cards.sql, then migration b30.
 -- Vložíme základní hrdiny
 INSERT INTO heroes (name, ability_name, ability_description, ability_cost, image) VALUES
     ('Mage', 'Fireblast', 'Deal 2 damage to enemy hero', 2, 'mage'),
     ('Priest', 'Lesser Heal', 'Restore 2 health to your hero', 2, 'priest');
 
+-- HISTORICAL (see the header above the first hero insert).
 -- Přidáme nové hrdiny do tabulky heroes
 INSERT INTO heroes (name, ability_name, ability_description, ability_cost, image) VALUES
     ('Seer', 'Fortune Draw', 'Draw a random card from your deck', 2, 'seer'),

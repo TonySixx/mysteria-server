@@ -29,7 +29,7 @@ const DEFAULT_CARD_BACK = Object.freeze({ id: 1, slug: 'sanctum-seal', name: 'Sa
 
 // Today's fallback when the hero row cannot be read (GameManager.loadHeroData)
 const DEFAULT_HERO = Object.freeze({
-    id: 1, name: 'Mage', ability_name: 'Fireblast', ability_description: 'Deal 2 damage to enemy hero',
+    id: 1, name: 'Fire Mage', ability_name: 'Fireblast', ability_description: 'Deal 2 damage to enemy hero',
     ability_cost: 2, image: 'mage'
 });
 
