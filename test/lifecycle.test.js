@@ -276,3 +276,98 @@ test('Klient 1.x nedostane v odpovědi na emoci replyTo', async t => {
     assert.deepEqual(alice.of('emote'), [{ player: 'self', emote: 'wow' }]);
     assert.deepEqual(bob.of('emote'), [{ player: 'opponent', emote: 'wow' }]);
 });
+
+test('LOW-A: zrušené hledání a nepovedený start hry proti AI nenechají hráče "ve hře"', async t => {
+    for (const failure of ['refused', 'throws']) {
+        const { manager, backend } = createManager(t);
+        const bystander = createSocket('carol');
+        const alice = createSocket('alice');
+        await manager.handlePlayerConnect(bystander);
+        await manager.handlePlayerConnect(alice);
+        const hold = holdLoadouts(manager);
+        if (failure === 'refused') backend.refuse.set('alice', 'profile_missing');
+        else manager.loadoutProvider.get = () => new Promise((resolve, reject) => hold.waitingReject = reject);
+        const starting = manager.startAIGame(alice, { difficulty: 'easy' });
+        manager.cancelSearch(alice);
+        if (failure === 'throws') hold.waitingReject(new Error('loadout down'));
+        await hold.release();
+        await starting;
+        await sleep(5);
+        assert.equal(manager.onlinePlayers.get('alice').status, 'online', failure);
+        const seen = bystander.of('online_players_delta').flatMap(delta => delta.changed).filter(entry => entry.id === 'alice');
+        assert.equal(seen.at(-1)?.status ?? 'online', 'online', failure);
+        assert.ok(!manager.hasGame('alice'));
+        hold.restore();
+    }
+});
+
+test('LOW-B: návrat po konci pošle odměnu s gameId jen jednou a nikdy starší stav po novějším', async t => {
+    const { manager, alice, bob, backend, gameId } = await startPvP(t, { backend: { failRecord: true } });
+    manager.RECONNECT_TIMEOUT = 60000;
+    // Jako meta/recorder.js + meta/rewards.js: výsledek zapsaný později doručí recorder sám
+    const late = [];
+    manager.matchRecorder.onLateSummary = (result, summary) => {
+        late.push(result.gameId);
+        const socket = manager.games.get(result.gameId)?.players[0].socket;
+        if (socket && socket.connected) socket.emit('rewardEarned', { ...summary.player1, gameId: result.gameId, delayed: true });
+    };
+    manager.watchLateSummaries(manager.matchRecorder);
+    alice.drop();
+    bob.client('surrender');
+    await waitFor(() => backend.results.length === 1, 'výsledek se nezapsal');
+    // Bob dostal odměnu (zatím nezapsanou) s gameId
+    assert.deepEqual(bob.of('rewardEarned').map(reward => [reward.gameId, reward.recorded]), [[gameId, false]]);
+    // Alice se vrátí, dvakrát ze stejného spojení: odměna jednou
+    const alice2 = createSocket('alice');
+    assert.equal(await manager.handleReconnect(alice2, 'alice', 0), true);
+    assert.equal(await manager.handleReconnect(alice2, 'alice', 0), true);
+    assert.deepEqual(alice2.of('rewardEarned').map(reward => [reward.gameId, reward.recorded]), [[gameId, false]]);
+    // Databáze se vrátí: recorder doručí zapsaný výsledek
+    const summary = { player1: { playerId: 'alice', result: 'win', gold: 50, goldBalance: 1050, countsForRewards: true }, player2: null };
+    manager.matchRecorder.onLateSummary(backend.results[0], summary);
+    assert.deepEqual(late, [gameId]);
+    assert.equal(alice2.of('rewardEarned').at(-1).recorded, undefined, 'pozdější odměna od recorderu');
+    // Další návrat ze stejného spojení nepošle nic, z nového spojení jen zapsaný stav
+    assert.equal(await manager.handleReconnect(alice2, 'alice', 0), true);
+    assert.equal(alice2.of('rewardEarned').length, 2);
+    const alice3 = createSocket('alice');
+    assert.equal(await manager.handleReconnect(alice3, 'alice', 0), true);
+    const [reward] = alice3.of('rewardEarned');
+    assert.deepEqual([alice3.of('rewardEarned').length, reward.gameId, reward.recorded, reward.delayed, reward.gold], [1, gameId, true, true, 50]);
+});
+
+test('Návrat po konci: ze dvou skončených her v paměti platí ta novější', async t => {
+    const { manager, backend } = createManager(t);
+    manager.gameRemoveDelay = 60000;
+    const alice = createSocket('alice');
+    const games = [];
+    for (const opponent of ['bob', 'carol']) {
+        const other = createSocket(opponent);
+        const gameId = await manager.createGame(alice, other);
+        t.after(() => manager.removeGame(gameId));
+        games.push(gameId);
+        other.client('surrender');
+        await waitFor(() => backend.results.length === games.length, 'výsledek se nezapsal');
+    }
+    const again = createSocket('alice');
+    assert.equal(await manager.handleReconnect(again, 'alice', 0), true);
+    assert.equal(again.of('reconnectedToGame')[0].gameId, games[1]);
+});
+
+test('Po konci hry se emoce nepřeposílají', async t => {
+    const { alice, bob } = await startPvP(t);
+    bob.client('surrender');
+    await sleep(5);
+    alice.client('emote', { emote: 'wow', requestId: 3 });
+    assert.deepEqual(bob.of('emote'), []);
+    assert.deepEqual(alice.of('emote'), []);
+    assert.equal(alice.last().replies.at(-1).code, 'GAME_OVER');
+});
+
+test('Klient 1.x dostane i odmítnutí opakovaného útoku anglicky', async t => {
+    const { alice, game } = await startPvP(t, { alice: { protocolVersion: null } });
+    game().players[0].field = cards(['Stone Guardian']);
+    game().players[0].field[0].hasAttacked = true;
+    alice.client('attack', { attackerIndex: 0, targetIndex: 0, isHeroTarget: true });
+    assert.equal(alice.last().notification, 'This unit has already attacked this turn!');
+});

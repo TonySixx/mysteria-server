@@ -23,7 +23,11 @@ const FILTERS = {
     noTaunt: target => target.kind !== 'unit' || !target.unit.hasTaunt,
     damaged: (target, state) => target.kind === 'hero'
         ? state.players[target.player].hero.health < HERO_MAX_HEALTH
-        : target.unit.health < target.unit.maxHealth
+        : target.unit.health < target.unit.maxHealth,
+    // Mirror Entity: kopie stejných hodnot by nic nezměnila (rule.source = jednotka s battlecry)
+    changesStats: (target, state, rule) => target.kind !== 'unit' || !rule.source
+        || target.unit.attack !== rule.source.attack || target.unit.health !== rule.source.health
+        || target.unit.health !== rule.source.maxHealth
 };
 
 const countUnits = field => field.filter(Boolean).length;
@@ -58,7 +62,7 @@ const BATTLECRIES = {
     'Lava Golem': { targetClass: 'ENEMY_CHARACTER' },
     'Water Elemental': { targetClass: 'ENEMY_MINION', filter: 'notFrozen' },
     'Frost Warden': { targetClass: 'ENEMY_MINION', filter: 'notFrozen' },
-    'Mirror Entity': { targetClass: 'ENEMY_MINION' }
+    'Mirror Entity': { targetClass: 'ENEMY_MINION', filter: 'changesStats' }
 };
 
 // Schopnosti hrdinů podle id hrdiny (1 Fireblast a 3 Fortune Draw cíl nemají)
@@ -73,10 +77,12 @@ const ABILITIES = {
 const RANDOM_SPELLS = new Set(['Magic Arrows', 'Mind Copy', 'Mind Theft']);
 const RANDOM_BATTLECRIES = new Set(['Chaos Imp', 'Chaos Lord', 'Mind Mimic', 'Spell Seeker', 'Arcane Scholar']);
 
+// Texty odmítnutí mají jediný zdroj: REJECTIONS v requests.js
+const { REJECTIONS } = require('./requests');
 const TARGET_CODES = {
-    NO_VALID_TARGET: 'No valid target!',
-    TARGET_REQUIRED: 'Choose a target.',
-    INVALID_TARGET: 'Invalid target.'
+    NO_VALID_TARGET: REJECTIONS.NO_VALID_TARGET,
+    TARGET_REQUIRED: REJECTIONS.TARGET_REQUIRED,
+    INVALID_TARGET: REJECTIONS.INVALID_TARGET
 };
 
 // Pravidlo cílení karty: { kind: 'spell' | 'battlecry', mode, targetClass?, filter?, castable? } nebo null
@@ -88,7 +94,7 @@ function cardTargeting(card) {
         return null;
     }
     if (card.type === 'unit') {
-        if (BATTLECRIES[card.name]) return { kind: 'battlecry', mode: 'chosen', ...BATTLECRIES[card.name] };
+        if (BATTLECRIES[card.name]) return { kind: 'battlecry', mode: 'chosen', ...BATTLECRIES[card.name], source: card };
         if (RANDOM_BATTLECRIES.has(card.name)) return { kind: 'battlecry', mode: 'random' };
     }
     return null;
@@ -112,7 +118,7 @@ function legalTargets(state, playerIndex, rule) {
         if (unit && unit.health > 0) candidates.push({ kind: 'unit', player: side, unit });
     }
     const filter = rule.filter ? FILTERS[rule.filter] : null;
-    return filter ? candidates.filter(target => filter(target, state)) : candidates;
+    return filter ? candidates.filter(target => filter(target, state, rule)) : candidates;
 }
 
 // Cíl z enginu jako Ref z pohledu hráče viewer

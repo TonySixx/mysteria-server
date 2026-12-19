@@ -293,9 +293,11 @@ string instead.
 
 `emote { emote, requestId? }` sends one of six fixed emotes. Both players get
 `emote { player: Side, emote }` (`player` is relative to the receiver; the
-sender's copy also has `replyTo`). An AI opponent does not receive emotes. Each
-player may send 3 emotes at once, then one more every 2 s (`RATE_LIMITED`); the
-meta layer additionally drops floods (`meta/guards.js`).
+sender's copy also has `replyTo`, v2 only). An AI opponent does not receive
+emotes. Each player may send 3 emotes at once, then one more every 2 s
+(`RATE_LIMITED`); the meta layer additionally drops floods (`meta/guards.js`).
+After the end of the game emotes are not relayed (v2: `GAME_OVER`, legacy: no
+answer).
 
 ---
 
@@ -372,12 +374,14 @@ Sent once to each human player after the game result has been recorded:
   "completedChallenges": [ { "challengeId": 2, "challengeName": "Daily Player", "reward": 100 } ],
   "challengeProgress":   [ { "challengeId": 3, "challengeName": "Weekly Champion", "currentProgress": 4, "targetProgress": 10 } ],
   "unlockedCardBacks":   [ { "id": 9, "slug": "crown-of-the-sanctum", "name": "Crown of the Sanctum", "rarity": "legendary" } ],
-  "recorded": true }
+  "recorded": true,
+  "gameId": "mxubn3ta-2drsp0" }
 ```
 
 The player's part of the database summary is passed on unchanged
 (`docs/BACKEND-DESIGN.md` §9.3); the server only adds `message` when the
-database has none and `recorded`.
+database has none, `recorded` and `gameId` (every `rewardEarned` carries the
+`gameId` of its game, in both dialects).
 
 `rewardBlockedReason` (this player; `null` = the game counted normally):
 
@@ -405,7 +409,10 @@ carries only the player's own code, which is the one that applies to them.
   it has already shown).
 * **legacy** gets it only when gold was earned or a challenge progressed (as 1.x).
 
-It arrives after the final `gameState` of the game.
+It arrives after the final `gameState` of the game. A reconnect into the finished
+game (6.1) sends the latest reward state the server knows for that game (the
+recorded one once a delayed result has arrived, never the older `recorded: false`
+after it), at most once per connection.
 
 ---
 
@@ -737,9 +744,11 @@ A cause with no visible effect has `targets: []`.
    The opponent gets `opponentReconnected`. If the game has already ended but is
    still held by the server (5 s after the end), the answer is the same
    `reconnectedToGame` with the final state (`gameOver: true`), followed by the
-   player's `rewardEarned` when it was already sent (otherwise it follows when
-   the result is recorded); the account is not reserved again. Without a game to
-   return to the server answers `reconnectFailed`.
+   player's latest `rewardEarned` (3.3) unless this connection already has it
+   (otherwise it follows when the result is recorded); the account is not reserved
+   again. If the account has several finished games in memory, the answer is for
+   the one that ended last. Without a game to return to the server answers
+   `reconnectFailed`.
 4. From then on the new socket receives normal `gameState` messages that continue
    the sequence.
 5. If the player does not return within 30 s, they **lose**: the game ends with
@@ -1208,7 +1217,7 @@ rules in `game/targeting.js`). Implemented since delivery 2 of WP-SRV-GAME.
 | Source Healing | FRIENDLY_CHARACTER (damaged) | Restore one per minion on the board (needs at least one) |
 | Fire Elemental, Shadow Assassin, Lava Golem (battlecry) | ENEMY_CHARACTER | 2 / 2 / 3 damage |
 | Water Elemental, Frost Warden (battlecry) | ENEMY_MINION (not frozen) | Freeze |
-| Mirror Entity (battlecry) | ENEMY_MINION | Copy its Attack and Health |
+| Mirror Entity (battlecry) | ENEMY_MINION (with other Attack or Health than the Mirror Entity) | Copy its Attack and Health |
 | Priest: Lesser Heal | FRIENDLY_CHARACTER (damaged) | Restore 2 |
 | Defender: Protect | FRIENDLY_MINION (without Taunt) | Taunt |
 | Warrior: Battle Command | FRIENDLY_MINION | +1 Attack |
