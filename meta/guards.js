@@ -12,8 +12,12 @@ const { TokenBucket } = require('./rateLimit');
 const { isExpired } = require('./socketAuth');
 
 // capacity = burst, perSecond = sustained rate
+// game: the largest legal turn is about 28 actions (7 minions, up to 4 of them
+// attacking twice = 11 attacks; about 14 card plays with 0-cost cards and the Coin;
+// hero power; endTurn; a resync). The burst of 40 lets a client send even that turn
+// in one instant, twice in a row within a second; only scripted floods reach it.
 const LIMITS = {
-    game: { capacity: 20, perSecond: 20, events: ['playCard', 'attack', 'useHeroAbility', 'endTurn', 'surrender', 'resync'] },
+    game: { capacity: 40, perSecond: 20, events: ['playCard', 'attack', 'useHeroAbility', 'endTurn', 'surrender', 'resync'] },
     chat: { capacity: 5, perSecond: 0.5, events: ['chatMessage'] },
     emote: { capacity: 5, perSecond: 0.5, events: ['emote'] },
     lobby: { capacity: 3, perSecond: 1, events: ['joinGame', 'cancelSearch', 'startAIGame'] },

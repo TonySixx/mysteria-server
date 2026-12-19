@@ -230,8 +230,10 @@ its replies.
 
 The number of requests is bounded before they reach the game, by the meta layer
 (`meta/guards.js`, per socket): game actions (`playCard`, `attack`,
-`useHeroAbility`, `endTurn`, `surrender`, `resync`) 20 at once, then 20 per
-second. A request over that limit never reaches the game and gets no reply of its
+`useHeroAbility`, `endTurn`, `surrender`, `resync`) 40 at once, then 20 per
+second — more than the largest legal turn (about 28 actions), so even a client
+that sends a whole queued turn in one instant stays under it (pinned by
+`test/meta-server.test.js`). A request over that limit never reaches the game and gets no reply of its
 own; the sender gets at most one `error { code: 'RATE_LIMITED', message }` per
 second for them, and a socket that keeps flooding is disconnected. A client that
 waits for each reply before sending the next request never reaches the limit.

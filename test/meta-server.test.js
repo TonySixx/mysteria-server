@@ -428,6 +428,33 @@ test('REST: zůstal jen /api/ping bez údajů o prostředí; odstraněné endpoi
     }
 });
 
+test('limity: největší legální tah (28 herních akcí naráz, dvakrát za sekundu) projde celý, zahlcení ne', async t => {
+    const env = await startServer();
+    t.after(() => env.close());
+    const client = env.connect({ token: await mintToken() });
+    await connected(client);
+    const received = [];
+    const serverSocket = serverSocketOf(env, USERS.alice);
+    for (const event of ['playCard', 'attack', 'useHeroAbility', 'endTurn', 'resync']) {
+        serverSocket.on(event, () => received.push(event));
+    }
+    const refusals = [];
+    client.on('error', error => refusals.push(error));
+    // 11 attacks (7 minions, 4 of them attacking twice), 14 plays, hero power, resync, endTurn
+    const turn = [...Array(14).fill('playCard'), ...Array(11).fill('attack'), 'useHeroAbility', 'resync', 'endTurn'];
+    for (const event of turn) client.emit(event, { requestId: `r-${received.length}` });
+    await wait(1000);
+    for (const event of turn) client.emit(event, {});
+    await wait(300);
+    assert.equal(received.length, 2 * turn.length, `delivered ${received.length} of ${2 * turn.length}`);
+    assert.equal(refusals.length, 0);
+    // a script sending far more at once is cut off
+    for (let i = 0; i < 100; i++) client.emit('attack', {});
+    await wait(300);
+    assert.ok(received.length < 2 * turn.length + 100);
+    assert.ok(refusals.some(error => error && error.code === 'RATE_LIMITED' || error === 'Too many requests. Slow down a little.'));
+});
+
 test('REST: chyba uvnitř serveru = obecná 500 bez podrobností (L-5)', async () => {
     const { createHttpApp } = require('../meta/http');
     const lines = [];

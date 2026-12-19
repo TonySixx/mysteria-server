@@ -80,7 +80,7 @@ IPv6 adresy se počítají po sítích /64.
   Klient 2.0, který token neobnoví, dostane po vypršení `auth:expired` a odpojí se (nikdy uprostřed hry).
 - Jeden účet = jedno spojení: nové spojení převezme staré, staré dostane `session:replaced` a hned se odpojí,
   takže `attemptReconnect` na novém spojení funguje okamžitě.
-- Limity na každou událost (chat 5 / 10 s, herní akce 20 / s, hledání hry 3 naráz, …); přes limit
+- Limity na každou událost (chat 5 / 10 s, herní akce 40 naráz a pak 20 / s, hledání hry 3 naráz, …); přes limit
   přijde `RATE_LIMITED` (u `joinGame`/`startAIGame` vždy jako `joinGameResponse`), stálé zahlcování spojení ukončí.
   Omezený je i počet připojení z jedné adresy a origin prohlížeče.
 - REST: zůstal jen `GET /api/ping`. Staré `/api/decks`, `/api/heroes`, `PATCH /api/profiles/hero`
