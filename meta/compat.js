@@ -10,7 +10,8 @@
 //   * the in-game name is the username from `profiles`, never the handshake one;
 //   * `gameStarted`/`gameEnded` from the client only re-sync the sender's own
 //     presence from the server's state (they used to switch any game's players);
-//   * one disconnect path (the game's own listener handles in-game disconnects).
+//   * one disconnect path (the game's own listener handles in-game disconnects);
+//   * request_online_players is answered to the requester only.
 
 function createCompatHandlers({ gameManager, providers, log = console }) {
     // Database username for the old GameManager, which reads socket.username.
@@ -28,6 +29,12 @@ function createCompatHandlers({ gameManager, providers, log = console }) {
         return socket.data.usernameReady;
     }
 
+    function onlinePlayersList() {
+        return Array.from(gameManager.onlinePlayers.values()).map(player => ({
+            id: player.id, username: player.username, rank: player.rank, status: player.status
+        }));
+    }
+
     function inGame(socket) {
         return gameManager.playerGameMap.has(socket.id);
     }
@@ -35,6 +42,13 @@ function createCompatHandlers({ gameManager, providers, log = console }) {
     return {
         connected(socket) {
             loadUsername(socket);
+            // The old GameManager answers request_online_players by broadcasting the
+            // list to everybody; answer only the requester instead.
+            socket.use((packet, next) => {
+                if (packet[0] !== 'request_online_players') return next();
+                socket.emit('online_players_update', onlinePlayersList());
+                return undefined;
+            });
             gameManager.handlePlayerConnect(socket, socket.userId);
             // The old GameManager never resets presence after a game; the 1.x client
             // reports it. Only the sender's own status may change, and only to what

@@ -23,6 +23,7 @@ const { attachPacketGuards } = require('./guards');
 const { KeyedLimiter } = require('./rateLimit');
 const { createHttpApp } = require('./http');
 const { createCompatHandlers } = require('./compat');
+const { readLastEventSeq } = require('../game/requests');
 
 const MAX_PACKET_BYTES = 16 * 1024;
 
@@ -144,7 +145,8 @@ function createGameServer(options) {
         }));
         socket.on('attemptReconnect', async data => {
             try {
-                const lastEventSeq = data && typeof data === 'object' ? data.lastEventSeq : undefined;
+                // same request validation as the in-game events (null = not given / invalid)
+                const lastEventSeq = readLastEventSeq(data) ?? undefined;
                 const reconnected = await gameManager.handleReconnect(socket, socket.userId, lastEventSeq);
                 if (!reconnected) socket.emit('reconnectFailed');
             } catch (error) {

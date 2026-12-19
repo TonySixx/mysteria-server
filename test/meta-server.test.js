@@ -183,6 +183,14 @@ test('jedna relace na účet: nové připojení převezme staré hned (session:r
     await wait(100);
     const reconnect = manager.calls.find(call => call.name === 'handleReconnect');
     assert.deepEqual(reconnect.data, { userId: USERS.alice, lastEventSeq: 12 });
+
+    // lastEventSeq goes through the same request validation as the game events
+    const failed = once(second, 'reconnectFailed');
+    manager.reconnectable.clear();
+    second.emit('attemptReconnect', { lastEventSeq: '12; drop', userId: USERS.bob });
+    await failed;
+    const second_ = manager.calls.filter(call => call.name === 'handleReconnect')[1];
+    assert.deepEqual(second_.data, { userId: USERS.alice, lastEventSeq: undefined });
 });
 
 test('auth:refresh: nový token prodlouží platnost (ack); token jiného uživatele spojení ukončí', async t => {
@@ -266,6 +274,21 @@ test('limity: zahlcení chatem a joinGame se zahodí a odesílatel dostane RATE_
     assert.equal(chats, 5);
     assert.equal(errors[0].code, 'RATE_LIMITED');
     assert.equal(errors.length, 1, 'at most one answer per second');
+
+    // chat that is not text or far too long is not passed on (the engine trims to 200)
+    const other = env.connect({ token: await mintToken({ sub: USERS.bob }), protocolVersion: 2, clientVersion: '2.0.0' });
+    await connected(other);
+    let otherChats = 0;
+    serverSocketOf(env, USERS.bob).on('chatMessage', () => { otherChats += 1; });
+    const otherErrors = [];
+    other.on('error', error => otherErrors.push(error));
+    other.emit('chatMessage', { message: 'x'.repeat(5000) });
+    other.emit('chatMessage', { message: { html: '<b>' } });
+    other.emit('chatMessage', 'plain string');
+    other.emit('chatMessage', { message: 'hello' });
+    await wait(100);
+    assert.equal(otherChats, 1);
+    assert.equal(otherErrors.length, 0, 'malformed chat is dropped silently');
 
     const responses = [];
     client.on('joinGameResponse', response => responses.push(response));

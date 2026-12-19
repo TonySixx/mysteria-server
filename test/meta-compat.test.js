@@ -86,6 +86,15 @@ test('COMPAT: dnešní GameManager — dva klienti 1.x se spojí, jména ve hře
     assert.equal((await aliceJoined).status, 'joined');
     assert.equal((await bobJoined).status, 'joined');
 
+    // request_online_players is answered to the requester only
+    let bobLists = 0;
+    bob.on('online_players_update', () => { bobLists += 1; });
+    const list = once(alice, 'online_players_update');
+    alice.emit('request_online_players');
+    assert.ok(Array.isArray(await list));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(bobLists, 0);
+
     const state = await aliceState;
     const text = JSON.stringify(state);
     assert.ok(text.includes('Alice_DB') && text.includes('Bob_DB'), 'names from the database');

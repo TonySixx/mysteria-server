@@ -29,6 +29,15 @@ for (const [group, { events }] of Object.entries(LIMITS)) {
 }
 
 const LOBBY_STARTS = new Set(['joinGame', 'startAIGame']);
+// Chat is plain text shown to the opponent. The engine trims it to 200 characters;
+// anything far longer or not text is not passed on at all.
+const CHAT_MAX_RAW_LENGTH = 1000;
+
+function chatPayloadOk(packet) {
+    const data = packet[1];
+    return data !== null && typeof data === 'object' && !Array.isArray(data)
+        && typeof data.message === 'string' && data.message.length <= CHAT_MAX_RAW_LENGTH;
+}
 const FLOOD_WINDOW_MS = 10 * 1000;
 const FLOOD_LIMIT = 100;
 const ANSWER_INTERVAL_MS = 1000;
@@ -71,6 +80,7 @@ function attachPacketGuards(socket, { now = Date.now, log = console } = {}) {
         }
 
         if (bucket.take(time)) {
+            if (event === 'chatMessage' && !chatPayloadOk(packet)) return;
             next();
             return;
         }
@@ -92,4 +102,4 @@ function attachPacketGuards(socket, { now = Date.now, log = console } = {}) {
     });
 }
 
-module.exports = { attachPacketGuards, LIMITS };
+module.exports = { attachPacketGuards, LIMITS, CHAT_MAX_RAW_LENGTH };
