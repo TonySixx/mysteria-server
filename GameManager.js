@@ -14,6 +14,7 @@ const { createPlayerView, DEFAULT_CARD_BACK } = require('./game/playerView');
 const requests = require('./game/requests');
 const { createLegacyBackend } = require('./game/backend/legacy');
 const { rewardEarnedPayload } = require('./meta/rewards');
+const { legacyTarget } = require('./game/legacyTargeting');
 
 const CHAT_MAX_LENGTH = 200;
 
@@ -798,12 +799,16 @@ class GameManager {
             this.rejectRequest(gameId, playerIndex, requestId, 'INVALID_REQUEST', { legacyText: null });
             return;
         }
-        const { cardIndex, destinationIndex, target } = request;
+        const { cardIndex, destinationIndex } = request;
         const card = game.players[playerIndex].hand[cardIndex];
+        // LEGACY: klient 1.x cíl vybrat neumí, vybere ho server (game/legacyTargeting.js)
+        const target = request.target === null && this.isLegacy(game.players[playerIndex].socket)
+            ? legacyTarget(game, playerIndex, cardIndex)
+            : request.target;
 
-        // Pravidla ověříme předem, stejně jako nápovědu playable: odmítnutá žádost
-        // tak nic nezmění (dřív v prvním tahu proměnila Hand of Fate ve Fate Token)
-        const playError = getPlayError(game, playerIndex, cardIndex);
+        // Pravidla i cíl ověříme předem, stejně jako nápovědu playable: odmítnutá
+        // žádost tak nic nezmění (dřív v prvním tahu proměnila Hand of Fate ve Fate Token)
+        const playError = getPlayError(game, playerIndex, cardIndex, target);
         if (playError) {
             this.rejectRequest(gameId, playerIndex, requestId, playError.code, { text: playError.text });
             return;
@@ -939,11 +944,16 @@ class GameManager {
         if (!checked) return;
         const { game, requestId } = checked;
 
-        if (!requests.readHeroAbility(data)) {
+        const request = requests.readHeroAbility(data);
+        if (!request) {
             this.rejectRequest(gameId, playerIndex, requestId, 'INVALID_REQUEST', { legacyText: null });
             return;
         }
-        const abilityError = getHeroAbilityError(game, playerIndex);
+        // LEGACY: klient 1.x cíl vybrat neumí, vybere ho server (game/legacyTargeting.js)
+        const target = request.target === null && this.isLegacy(game.players[playerIndex].socket)
+            ? legacyTarget(game, playerIndex, null)
+            : request.target;
+        const abilityError = getHeroAbilityError(game, playerIndex, target);
         if (abilityError) {
             this.rejectRequest(gameId, playerIndex, requestId, abilityError.code, { text: abilityError.text });
             return;
@@ -951,7 +961,7 @@ class GameManager {
 
         const eventsBefore = game.eventLog.head;
         const logBefore = this.logLength(game);
-        const newState = useHeroAbility(game, playerIndex);
+        const newState = useHeroAbility(game, playerIndex, target);
         const notice = this.takeNotification(newState);
 
         // Schopnost se nepoužila: odpověď jen hráči
@@ -1492,7 +1502,7 @@ class GameManager {
                 } else if (move.type === 'attack') {
                     await this.handleAttack(gameId, AI, move);
                 } else {
-                    await this.handleHeroAbility(gameId, AI);
+                    await this.handleHeroAbility(gameId, AI, move.target ? { target: move.target } : undefined);
                 }
 
                 game = getActiveGame();

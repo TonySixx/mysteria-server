@@ -270,13 +270,15 @@ function unitRef(state, unit, owner) {
 }
 
 // Schopnost jednotky se právě spustila; její účinky následují hned za touto událostí
-function triggered(state, unit, owner, trigger) {
+// extra: u battlecry zvolený cíl (target, targetMode), viz game/targeting.js
+function triggered(state, unit, owner, trigger, extra) {
     if (!state.eventLog) return;
     const resolved = resolveOwner(state, unit, owner);
     state.eventLog.push('triggered', {
         source: unitEntity(unit, resolved),
         name: unit.name,
-        trigger
+        trigger,
+        ...extra
     });
 }
 

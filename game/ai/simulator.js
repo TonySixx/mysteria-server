@@ -9,6 +9,7 @@ const { attack } = require('../combatLogic');
 const { createCardFromRow } = require('../cardFactory');
 const { shuffle, uniqueId } = require('../engineUtils');
 const { withoutInstanceIds } = require('../events');
+const { cardTargeting, abilityTargeting, legalTargets, checkTarget } = require('../targeting');
 
 const MAX_FIELD = 7;
 const COLOSSUS_BASE_COST = 30;
@@ -123,7 +124,9 @@ function canPlay(state, card, player, opponent) {
     if (card.name === 'Fate Token' || getCardCost(state, card, opponent) > player.mana) return false;
     if (card.type === 'unit') return player.field.length < MAX_FIELD;
     if (card.type === 'secret') return !player.secrets.some(secret => secret.name === card.name);
-    return !getSpellCastError(card, player, opponent);
+    // Kouzlo s cílem bez platného cíle zahrát nejde (game/targeting.js)
+    return !getSpellCastError(card, player, opponent)
+        && !checkTarget(state, state.currentPlayer, cardTargeting(card), undefined).error;
 }
 
 const canAttack = unit => !unit.hasAttacked && !unit.frozen && unit.attack > 0;
@@ -137,6 +140,41 @@ function unitKey(unit) {
         (unit.temporaryOwnerChange ? `m${unit.turnsUntilReturn}` : '');
 }
 
+// Odlišné cíle efektu z pohledu hráče na tahu: [null] = bez cíle, [] = nejde použít.
+// Stejné jednotky (unitKey) jsou jeden cíl, jako u útoků.
+function targetOptions(state, rule) {
+    const playerIndex = state.currentPlayer;
+    if (!rule || rule.mode !== 'chosen') return [null];
+    if (rule.castable && !rule.castable(state, playerIndex)) return [];
+    const targets = legalTargets(state, playerIndex, rule);
+    if (targets.length === 0) return rule.kind === 'battlecry' ? [null] : [];
+    const options = [];
+    const seen = new Set();
+    for (const target of targets) {
+        const side = target.player === playerIndex ? 'self' : 'opponent';
+        const option = target.kind === 'hero'
+            ? { kind: 'hero', side, key: `${side}:hero` }
+            : { kind: 'unit', side, unitId: target.unit.id, unitName: target.unit.name, key: `${side}:${unitKey(target.unit)}` };
+        if (seen.has(option.key)) continue;
+        seen.add(option.key);
+        options.push(option);
+    }
+    return options;
+}
+
+// Cíl akce jako Ref pro engine; null = cíl v tomto stavu není
+function targetRef(state, option) {
+    if (option.kind === 'hero') return { kind: 'hero', owner: option.side };
+    const side = option.side === 'self' ? state.currentPlayer : 1 - state.currentPlayer;
+    const field = state.players[side].field;
+    const unit = field.find(candidate => candidate.id === option.unitId)
+        || field.find(candidate => `${option.side}:${unitKey(candidate)}` === option.key)
+        || field.find(candidate => candidate.name === option.unitName);
+    return unit ? { kind: 'unit', owner: option.side, instanceId: unit.instanceId } : null;
+}
+
+const withTarget = (action, option) => (option ? { ...action, target: option, targetName: option.key } : action);
+
 // Všechny smysluplně odlišné akce hráče na tahu
 function getActions(state) {
     const player = state.players[state.currentPlayer];
@@ -149,12 +187,14 @@ function getActions(state) {
         seenCards.add(card.name);
 
         const action = { type: 'playCard', cardId: card.id, cardName: card.name };
-        if (POSITIONAL_UNITS.has(card.name) && player.field.length > 1) {
-            for (let position = 0; position <= player.field.length; position++) {
-                actions.push({ ...action, position });
+        for (const option of targetOptions(state, cardTargeting(card))) {
+            if (POSITIONAL_UNITS.has(card.name) && player.field.length > 1) {
+                for (let position = 0; position <= player.field.length; position++) {
+                    actions.push(withTarget({ ...action, position }, option));
+                }
+            } else {
+                actions.push(withTarget(action, option));
             }
-        } else {
-            actions.push(action);
         }
     }
 
@@ -182,7 +222,9 @@ function getActions(state) {
     }
 
     if (!player.hero.hasUsedAbility && player.mana >= player.hero.abilityCost) {
-        actions.push({ type: 'heroAbility' });
+        for (const option of targetOptions(state, abilityTargeting(state, state.currentPlayer))) {
+            actions.push(withTarget({ type: 'heroAbility' }, option));
+        }
     }
 
     return actions;
@@ -199,14 +241,27 @@ function toMove(state, action) {
     const player = state.players[state.currentPlayer];
     const opponent = state.players[1 - state.currentPlayer];
 
+    // Cíl akce musí být platný i v tomto stavu (jiný odhad skrytých informací)
+    const resolveTarget = rule => {
+        if (!action.target) return checkTarget(state, state.currentPlayer, rule, null).error ? undefined : null;
+        const ref = targetRef(state, action.target);
+        return ref && !checkTarget(state, state.currentPlayer, rule, ref).error ? ref : undefined;
+    };
+
     if (action.type === 'heroAbility') {
-        return !player.hero.hasUsedAbility && player.mana >= player.hero.abilityCost ? { type: 'heroAbility' } : null;
+        if (player.hero.hasUsedAbility || player.mana < player.hero.abilityCost) return null;
+        const target = resolveTarget(abilityTargeting(state, state.currentPlayer));
+        if (target === undefined) return null;
+        return target ? { type: 'heroAbility', target } : { type: 'heroAbility' };
     }
 
     if (action.type === 'playCard') {
         const cardIndex = findIndex(player.hand, action.cardId, action.cardName);
         if (cardIndex === -1 || !canPlay(state, player.hand[cardIndex], player, opponent)) return null;
+        const target = resolveTarget(cardTargeting(player.hand[cardIndex]));
+        if (target === undefined) return null;
         const move = { type: 'playCard', cardIndex };
+        if (target) move.target = target;
         if (player.hand[cardIndex].type === 'unit') {
             move.destinationIndex = Math.min(action.position ?? player.field.length, player.field.length);
         }
@@ -243,12 +298,12 @@ function applyAction(state, action) {
                 card.manaCost = getCardCost(next, card, next.players[1 - playerIndex]);
             }
             hand[move.cardIndex] = card;
-            return playCardCommon(next, playerIndex, move.cardIndex, null, move.destinationIndex);
+            return playCardCommon(next, playerIndex, move.cardIndex, move.target || null, move.destinationIndex);
         }
         case 'attack':
             return attack(move.attackerIndex, move.targetIndex, move.isHeroTarget)(next);
         default:
-            return useHeroAbility(next, playerIndex);
+            return useHeroAbility(next, playerIndex, move.target || null);
     }
 }
 

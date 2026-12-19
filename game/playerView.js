@@ -5,6 +5,7 @@
 // sem nepřidávají; ty přidává GameManager, který ví, co už hráč dostal.
 
 const { getPlayError, getHeroAbilityError } = require('./gameLogic');
+const { cardTargeting, abilityTargeting, targetingHint } = require('./targeting');
 const { logForViewer } = require('./logHtml');
 
 // Hráč z pohledu viewer: 'self' / 'opponent'
@@ -21,11 +22,19 @@ const NEVER_ATTACKS = new Set(['Ancient Guardian']);
 // sleeping      je tah majitele a v tomto tahu útočit nemůže, i když ještě neútočila
 //               (Sleeping Giant, převzetí Mind Control…);
 // attackReady   je tah majitele a engine by útok této jednotky teď přijal.
+// Interní pole enginu, která klient nepotřebuje
+function withoutEngineFields(card) {
+    const { printedAttack, printedHealth, ...rest } = card;
+    void printedAttack;
+    void printedHealth;
+    return rest;
+}
+
 function unitView(game, unit, owner) {
     const ownersTurn = !game.gameOver && game.currentPlayer === owner;
     const cannotAttack = NEVER_ATTACKS.has(unit.name);
     return {
-        ...unit,
+        ...withoutEngineFields(unit),
         cannotAttack,
         sleeping: ownersTurn && !cannotAttack && Boolean(unit.hasAttacked) && unit.attackedOnTurn !== game.turnNumber,
         attackReady: ownersTurn && !cannotAttack && !unit.frozen && !unit.hasAttacked
@@ -57,8 +66,17 @@ function createPlayerView(game, playerIndex) {
         eventSeq: game.eventLog ? game.eventLog.head : 0,
         events: [],
         player: {
-            hero: { ...player.hero, abilityUsable: ownTurn && !getHeroAbilityError(game, playerIndex) },
-            hand: player.hand.map((card, index) => ({ ...card, playable: ownTurn && !getPlayError(game, playerIndex, index) })),
+            // Nápovědy jen pro vlastní stranu: co jde teď zahrát a na jaké cíle (game/targeting.js)
+            hero: {
+                ...player.hero,
+                abilityUsable: ownTurn && !getHeroAbilityError(game, playerIndex),
+                abilityTargeting: targetingHint(game, playerIndex, abilityTargeting(game, playerIndex))
+            },
+            hand: player.hand.map((card, index) => ({
+                ...withoutEngineFields(card),
+                playable: ownTurn && !getPlayError(game, playerIndex, index),
+                targeting: targetingHint(game, playerIndex, cardTargeting(card))
+            })),
             field: player.field.map(unit => unitView(game, unit, playerIndex)),
             deck: player.deck.length,
             fatigueDamage: player.fatigueDamage || 0,

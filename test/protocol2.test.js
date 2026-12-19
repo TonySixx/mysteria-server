@@ -78,9 +78,17 @@ test('Odmítnutí: stálý kód, anglický text a notifikace jen odesílateli, j
     expectRejected(alice, 4, 'UNIT_CANNOT_ATTACK');
     alice.client('attack', { attackerIndex: 2, targetIndex: null, isHeroTarget: true, requestId: 5 });
     expectRejected(alice, 5, 'TAUNT_BLOCKS');
+    // Klient 2.0 musí cíl schopnosti Warriora zvolit sám, a to platný
     alice.client('useHeroAbility', { requestId: 6 });
-    assert.equal(alice.last().replyTo, 6);
-    alice.client('useHeroAbility', { requestId: 7 });
+    expectRejected(alice, 6, 'TARGET_REQUIRED');
+    assert.equal(alice.last().notification.text, 'Choose a target.');
+    const enemyUnit = { kind: 'unit', owner: 'opponent', instanceId: game().players[1].field[0].instanceId };
+    alice.client('useHeroAbility', { requestId: 60, target: enemyUnit });
+    expectRejected(alice, 60, 'INVALID_TARGET');
+    const ownUnit = { kind: 'unit', owner: 'self', instanceId: game().players[0].field[0].instanceId };
+    alice.client('useHeroAbility', { requestId: 61, target: ownUnit });
+    assert.deepEqual(alice.last().replies, [{ requestId: 61, ok: true }]);
+    alice.client('useHeroAbility', { requestId: 7, target: ownUnit });
     expectRejected(alice, 7, 'ABILITY_ALREADY_USED');
     alice.client('playCard', { cardIndex: 'x', requestId: 8 });
     expectRejected(alice, 8, 'INVALID_REQUEST');
@@ -419,6 +427,13 @@ test('Stav hry: playable, abilityUsable, připravenost jednotek, únava a ruby k
     let view = alice.last();
     assert.deepEqual(view.player.hand.map(card => card.playable), [true, false]);
     assert.equal(view.player.hero.abilityUsable, true);
+    // Nápověda k cílení: Warrior cílí na vlastní jednotku, karty v ruce cíl nemají
+    const ownRefs = game().players[0].field.map(unit => ({ kind: 'unit', owner: 'self', instanceId: unit.instanceId }));
+    assert.deepEqual(view.player.hero.abilityTargeting, { mode: 'chosen', required: true, targetClass: 'FRIENDLY_MINION', validTargets: ownRefs });
+    assert.deepEqual(view.player.hand.map(card => card.targeting.mode), ['none', 'none']);
+    assert.ok(!('abilityTargeting' in view.opponent.hero));
+    assert.ok(view.player.hand.every(card => !('printedAttack' in card) && !('printedHealth' in card)));
+    assert.ok(view.player.field.every(unit => !('printedAttack' in unit)));
     assert.deepEqual(view.player.field.map(unit => [unit.cannotAttack, unit.sleeping, unit.attackReady]), [[true, false, false], [false, false, true]]);
     // Soupeřovy jednotky nejsou na tahu
     assert.deepEqual(view.opponent.field.map(unit => [unit.cannotAttack, unit.sleeping, unit.attackReady]), [[false, false, false]]);
@@ -442,7 +457,8 @@ test('Stav hry: playable, abilityUsable, připravenost jednotek, únava a ruby k
     const giant = view.player.field.find(unit => unit.name === 'Sleeping Giant');
     assert.deepEqual([giant.sleeping, giant.attackReady], [true, false]);
     assert.equal(view.player.hero.abilityUsable, true);
-    alice.client('useHeroAbility', { requestId: 3 });
+    alice.client('useHeroAbility', { requestId: 3, target: { kind: 'unit', owner: 'self', instanceId: giant.instanceId } });
+    assert.deepEqual(alice.last().replies, [{ requestId: 3, ok: true }]);
     assert.equal(alice.last().player.hero.abilityUsable, false);
 
     // Únava: Bob nemá z čeho líznout
